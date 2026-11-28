@@ -1,10 +1,16 @@
-# Maze-solving robot – two separate programs
+# Maze-solving robot – two sketches
 
-* **`V1.ino` – ORIGINAL:** greedy reactive solver. Ultrasonic only, open-loop timed turns.
-* **`V2.ino` – SMART:** MPU gyro heading + ultrasonic fingerprints + a graph of the maze. Recognises places it has been, detects loops, backtracks.
+* **`V1.ino` – normal/original only:** greedy reactive solver. Ultrasonic only, open-loop timed turns. Contains nothing else.
+* **`V2.ino` – everything:** the original V1 algorithm **and** the smart algorithm (MPU gyro heading + ultrasonic fingerprints + maze graph) plus the selector. Default is the smart one.
 
-Each is **one self-contained sketch** (no other files needed), so only one algorithm can ever drive the motors. Each file has its own copy of the pin/threshold section ("section: sensor_config") – edit it in the file you use.
+Each is **one self-contained sketch** (no other files needed). In `V2.ino` only one algorithm is active at a time; the other never touches the motors.
+Each file has its own copy of the pin/threshold section ("section: sensor_config") – edit it in the file you use.
 **All pins are dummy placeholders. Nothing has been run on a real robot** (see "What is and is not verified").
+
+## Choosing the algorithm in V2.ino
+
+* Compile time: `#define NAV_ALGORITHM 2` (smart, default) or `1` (original) in the sensor_config section.
+* Run time (Serial Monitor 115200): send `x` (emergency stop), then `1` or `2`. A switch is refused while the robot is running.
 
 ## Use on the robot (Arduino IDE)
 
@@ -12,7 +18,7 @@ Each is **one self-contained sketch** (no other files needed), so only one algor
 2. Edit the "sensor_config" section: real pins, `#define SIMULATION_MODE 0`, calibration values. V2 also has a "maze_smart_config" section.
 3. V2 needs the `Wire` library (bundled) and ~1 KB RAM for the maze graph (`MAX_NODES`). Don't use a 2 KB-RAM board without lowering it.
 4. First test with the wheels **off the ground**: check motor directions (`LEFT/RIGHT_MOTOR_REVERSED`), then `IMU_YAW_AXIS_SIGN` (V2: a right turn must read positive), then sensor readings.
-5. Serial Monitor 115200: `x` = emergency stop, `r` = restart after a stop/error. Fit a **hardware** kill switch on the battery; the software e-stop is only polled.
+5. Serial Monitor 115200: `x` = emergency stop, `r` = restart after a stop/error (V2.ino also `1`/`2`). Fit a **hardware** kill switch on the battery; the software e-stop is only polled.
 
 Default is `SIMULATION_MODE 1` (virtual maze, no hardware driven) so the file runs safely before wiring exists.
 
@@ -20,14 +26,15 @@ Default is `SIMULATION_MODE 1` (virtual maze, no hardware driven) so the file ru
 
 | Path | What |
 |---|---|
-| `V1.ino`, `V2.ino` | the two sketches (generated, see below) |
+| `V1.ino` | original algorithm only (generated) |
+| `V2.ino` | original + smart + selector, everything (generated) |
 | `README.md`, `COMPARISON.md` | this file; V1 vs V2 logic and simulation results |
 | `dev/` | modular source (`maze_original.*`, `maze_smart.*`, `sensor_manager.*`, `motor_control.*`, `imu_mpu.*`, `heading_tracker.*`, `maze_memory.*`, `loop_detection.*`, simulator, selector) + PC tests |
 | `dev/host_test/` | PC runner, unit tests, maze generator, V1 freeze checksums |
 
-`V1.ino`/`V2.ino` are generated from `dev/` by `dev/host_test/make_single.py` (the modular files stay the source of truth). After editing anything in `dev/`, run it again. `dev/maze_robot.ino` + `nav_selector.*` is the old two-in-one build with the compile/run-time V1/V2 switch; it still works but is no longer needed.
+`V1.ino`/`V2.ino` are generated from `dev/` by `dev/host_test/make_single.py` (the modular files stay the source of truth). After editing anything in `dev/`, run it again. `dev/maze_robot.ino` + `nav_selector.*` is the multi-file form of the same two-in-one build that `V2.ino` now contains.
 
-V1's navigation code is unchanged: `dev/maze_original.*` is checksum-frozen (`dev/host_test/v1_source.sha256`), and its section inside `V1.ino` is the same text.
+V1's navigation code is unchanged: `dev/maze_original.*` is checksum-frozen (`dev/host_test/v1_source.sha256`). Its text is used as-is in both sketches (in `V2.ino` it is wrapped in a `v1impl` namespace so its private names cannot clash with the smart code).
 
 ## Build and test on a PC (no robot needed)
 
@@ -37,8 +44,9 @@ Needs `g++` and `python3`.
 cd dev/host_test
 ./build_single.sh                       # regenerates V1.ino/V2.ino, builds run_sim_v1 / run_sim_v2 from THOSE files
 ./run_sim_v2 --list                     # the 10 test mazes
-./run_sim_v2 --maze 5 --algo 2 --explore --verbose   # watch V2.ino explore the multi-loop maze
-./run_sim_v1 --maze 7 --algo 1          # V1.ino on a loop maze
+./run_sim_v2 --maze 5 --algo 2 --explore --verbose   # V2.ino: smart algorithm on the multi-loop maze
+./run_sim_v2 --maze 7 --algo 1          # V2.ino: its original algorithm
+./run_sim_v1 --maze 7 --algo 1          # V1.ino (original only)
 ./build.sh && ./run_tests.sh            # V2 acceptance suite (modular build): 52 checks
 g++ -std=c++11 -I. -I.. -o test_matching test_matching.cpp ../loop_detection.cpp ../maze_memory.cpp && ./test_matching
 sha256sum -c v1_source.sha256           # proves V1 source is unchanged
@@ -85,7 +93,7 @@ Pass rules: goal mazes reach `G`; explore runs end `EXPLORATION COMPLETE` with n
 
 ## What is and is not verified
 
-Verified (on a PC, with the real navigation code against the simulator, including the generated `V1.ino`/`V2.ino` themselves: V1.ino reproduces the frozen V1 log hash, V2.ino gives results identical to the modular build on all 10 mazes): all tests above, repeated over several noise seeds and with a +10 % turn-rate error and 2.5 °/s gyro bias; V1 unchanged (log hash + source checksum); the hardware code path (`SIMULATION_MODE 0`) **compiles** for both algorithms with a stub Arduino API.
+Verified (on a PC, with the real navigation code against the simulator, including the generated `V1.ino`/`V2.ino` themselves: V1.ino and V2.ino-with-algorithm-1 both reproduce the frozen V1 log hash; V2.ino-with-algorithm-2 gives results identical to the modular build on all 10 mazes and 2 seeds): all tests above, repeated over several noise seeds and with a +10 % turn-rate error and 2.5 °/s gyro bias; V1 unchanged (log hash + source checksum); the hardware code path (`SIMULATION_MODE 0`) **compiles** for both algorithms with a stub Arduino API.
 
 **Not verified:** anything on real hardware; compilation with the actual Arduino/board toolchain; the real MPU/ultrasonic/motor behaviour. The simulator is simple: kinematic steering, a round collision body, no ultrasonic beam cone/reflections/crosstalk, simple gyro noise + bias walk. Expect to re-tune thresholds, `OPENING_MIN_TIME_MS`, turn speeds and tolerances on the real robot, and re-run the tests with the simulator parameters (`SimParams` in `sim_world.h`) adjusted to what you measure.
 

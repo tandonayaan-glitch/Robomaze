@@ -3,7 +3,7 @@
 //  GENERATED FILE (host_test/make_single.py) - one self-contained sketch, no other files needed.
 //  Edit pins/thresholds in the "sensor_config" section below. Dummy pins: replace before use.
 //  Serial Monitor (115200): x = emergency stop, r = restart after stop/error.
-//  Does NOT contain the other version, so only this algorithm can drive the motors.
+//  Contains only this algorithm, so nothing else can drive the motors.
 // =============================================================================
 
 // =============================================================================
