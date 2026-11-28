@@ -1,64 +1,50 @@
-# Maze-solving robot – two independent navigation algorithms
+# Maze-solving robot – two separate programs
 
-* **V1 – ORIGINAL** (`maze_original.*`): greedy reactive solver. Ultrasonic only, open-loop timed turns. **Frozen** – unchanged.
-* **V2 – SMART** (`maze_smart.*`): MPU heading + ultrasonic fingerprints + a graph of the maze. Recognises places it has been, detects loops, backtracks.
+* **`V1.ino` – ORIGINAL:** greedy reactive solver. Ultrasonic only, open-loop timed turns.
+* **`V2.ino` – SMART:** MPU gyro heading + ultrasonic fingerprints + a graph of the maze. Recognises places it has been, detects loops, backtracks.
 
-Both share one hardware layer (pins, sensors, motors). Only one algorithm is ever active.
+Each is **one self-contained sketch** (no other files needed), so only one algorithm can ever drive the motors. Each file has its own copy of the pin/threshold section ("section: sensor_config") – edit it in the file you use.
 **All pins are dummy placeholders. Nothing has been run on a real robot** (see "What is and is not verified").
 
-## Files
+## Use on the robot (Arduino IDE)
 
-| File | Purpose | Used by |
-|---|---|---|
-| `maze_robot.ino` | entry point (`setup`/`loop`) | – |
-| `nav_selector.*` | chooses V1 or V2, switches safely | – |
-| `sensor_config.h` | **all pins + thresholds + build switches** | both |
-| `sensor_manager.*` | ultrasonic read, validation, median filter, wall/open + hysteresis, wall centring | both |
-| `motor_control.*` | motor driver layer, emergency stop | both |
-| `platform.*` | time, `delayMs()`, serial commands (`x`,`r`,`1`,`2`) | both |
-| `sim_world.*`, `sim_mazes.h` | virtual maze, ultrasonic + gyro simulation | both (simulation only) |
-| `maze_original.*` | **V1** | V1 |
-| `imu_mpu.*` | MPU driver (only file that talks to the IMU) | V2 |
-| `heading_tracker.*` | gyro calibration, heading, drift handling, closed-loop turns | V2 |
-| `maze_memory.*` | graph: nodes, exits, fingerprints, merge, backtrack search | V2 |
-| `loop_detection.*` | fingerprint similarity (rotation aware), arrival identification, route history | V2 |
-| `maze_smart.*`, `maze_smart_config.h` | **V2** state machine + its tuning | V2 |
-| `host_test/` | PC build: runner, unit tests, maze generator, V1 freeze checksums | – |
+1. Open `V1.ino` **or** `V2.ino`. The IDE asks to move it into a folder of the same name – accept (IDE rule, not ours).
+2. Edit the "sensor_config" section: real pins, `#define SIMULATION_MODE 0`, calibration values. V2 also has a "maze_smart_config" section.
+3. V2 needs the `Wire` library (bundled) and ~1 KB RAM for the maze graph (`MAX_NODES`). Don't use a 2 KB-RAM board without lowering it.
+4. First test with the wheels **off the ground**: check motor directions (`LEFT/RIGHT_MOTOR_REVERSED`), then `IMU_YAW_AXIS_SIGN` (V2: a right turn must read positive), then sensor readings.
+5. Serial Monitor 115200: `x` = emergency stop, `r` = restart after a stop/error. Fit a **hardware** kill switch on the battery; the software e-stop is only polled.
 
-V1 and V2 do not call each other and do not share navigation state. V1 does not include the IMU, memory or matching files.
+Default is `SIMULATION_MODE 1` (virtual maze, no hardware driven) so the file runs safely before wiring exists.
 
-## Switching between V1 and V2
+## Repository layout
 
-* **Compile time:** in `sensor_config.h` set `#define NAV_ALGORITHM 1` (original) or `2` (smart). Default is 1.
-* **Run time (Serial Monitor, 115200):** `x` = emergency stop, then `1` or `2` selects the algorithm and restarts it. A switch is refused while the robot is running – stop it first. `r` restarts the current algorithm after a stop/error.
-* Other switches in `sensor_config.h`: `SIMULATION_MODE` (1 = virtual maze, 0 = hardware), `REAR_SENSOR_INSTALLED`, `NAV_PREFER_LEFT` (0 = right-hand default).
+| Path | What |
+|---|---|
+| `V1.ino`, `V2.ino` | the two sketches (generated, see below) |
+| `README.md`, `COMPARISON.md` | this file; V1 vs V2 logic and simulation results |
+| `dev/` | modular source (`maze_original.*`, `maze_smart.*`, `sensor_manager.*`, `motor_control.*`, `imu_mpu.*`, `heading_tracker.*`, `maze_memory.*`, `loop_detection.*`, simulator, selector) + PC tests |
+| `dev/host_test/` | PC runner, unit tests, maze generator, V1 freeze checksums |
+
+`V1.ino`/`V2.ino` are generated from `dev/` by `dev/host_test/make_single.py` (the modular files stay the source of truth). After editing anything in `dev/`, run it again. `dev/maze_robot.ino` + `nav_selector.*` is the old two-in-one build with the compile/run-time V1/V2 switch; it still works but is no longer needed.
+
+V1's navigation code is unchanged: `dev/maze_original.*` is checksum-frozen (`dev/host_test/v1_source.sha256`), and its section inside `V1.ino` is the same text.
 
 ## Build and test on a PC (no robot needed)
 
 Needs `g++` and `python3`.
 
 ```bash
-cd host_test
-./build.sh                       # builds run_sim (+ regenerates the test mazes)
-./run_sim --list                 # the 10 test mazes
-./run_sim --maze 5 --algo 2 --explore --verbose   # watch V2 explore the multi-loop maze
-./run_sim --maze 7 --algo 1      # watch V1 on the same kind of maze
-./run_tests.sh                   # V2 acceptance suite: 52 checks, noise seeds, harsh gyro/turn errors
+cd dev/host_test
+./build_single.sh                       # regenerates V1.ino/V2.ino, builds run_sim_v1 / run_sim_v2 from THOSE files
+./run_sim_v2 --list                     # the 10 test mazes
+./run_sim_v2 --maze 5 --algo 2 --explore --verbose   # watch V2.ino explore the multi-loop maze
+./run_sim_v1 --maze 7 --algo 1          # V1.ino on a loop maze
+./build.sh && ./run_tests.sh            # V2 acceptance suite (modular build): 52 checks
 g++ -std=c++11 -I. -I.. -o test_matching test_matching.cpp ../loop_detection.cpp ../maze_memory.cpp && ./test_matching
-sha256sum -c v1_source.sha256    # proves V1 source is unchanged
+sha256sum -c v1_source.sha256           # proves V1 source is unchanged
 ```
 `run_sim` options: `--maze N --algo 1|2 --explore --verbose --trace --seed S --no-noise --turn-err PCT --gyro-bias DPS --cap-ms MS`.
-Rear sensor / left-hand variants: `EXTRA_FLAGS="-DREAR_SENSOR_INSTALLED=1 -DNAV_PREFER_LEFT=1" ./build.sh`.
-
-## Build for the robot (Arduino IDE)
-
-1. Put the whole `maze_robot/` folder (folder name must match `maze_robot.ino`) in your sketchbook. `host_test/` is ignored by the IDE.
-2. Edit `sensor_config.h`: real pins, `SIMULATION_MODE 0`, calibration values. For V2 also review `maze_smart_config.h`.
-3. V2 needs the board's `Wire` library (included with Arduino) and about 1 KB RAM for the maze graph (`MAX_NODES`). Do not use a board with 2 KB RAM unless you lower `MAX_NODES`.
-4. First tests with the wheels **off the ground**: check motor directions, `LEFT/RIGHT_MOTOR_REVERSED`, `IMU_YAW_AXIS_SIGN` (right turn must read positive in V2's `GYRO CAL`/`TURN RECORD` output), then sensor readings.
-5. Keep a **hardware** kill switch on the battery. The software emergency stop (button pin / `x`) is polled in software.
-
-SIMULATION_MODE on a real board works too (virtual maze), but the maze tables are sized for a PC; on a 2 KB board only use the first few mazes.
+Rear sensor / left-hand variants: `EXTRA_FLAGS="-DREAR_SENSOR_INSTALLED=1 -DNAV_PREFER_LEFT=1" ./build.sh`, or edit the defines in the sketch.
 
 ## Test coverage (spec section 10 → test mazes)
 
@@ -99,7 +85,7 @@ Pass rules: goal mazes reach `G`; explore runs end `EXPLORATION COMPLETE` with n
 
 ## What is and is not verified
 
-Verified (on a PC, with the real navigation code against the simulator): all tests above, repeated over several noise seeds and with a +10 % turn-rate error and 2.5 °/s gyro bias; V1 unchanged (log hash + source checksum); the hardware code path (`SIMULATION_MODE 0`) **compiles** for both algorithms with a stub Arduino API.
+Verified (on a PC, with the real navigation code against the simulator, including the generated `V1.ino`/`V2.ino` themselves: V1.ino reproduces the frozen V1 log hash, V2.ino gives results identical to the modular build on all 10 mazes): all tests above, repeated over several noise seeds and with a +10 % turn-rate error and 2.5 °/s gyro bias; V1 unchanged (log hash + source checksum); the hardware code path (`SIMULATION_MODE 0`) **compiles** for both algorithms with a stub Arduino API.
 
 **Not verified:** anything on real hardware; compilation with the actual Arduino/board toolchain; the real MPU/ultrasonic/motor behaviour. The simulator is simple: kinematic steering, a round collision body, no ultrasonic beam cone/reflections/crosstalk, simple gyro noise + bias walk. Expect to re-tune thresholds, `OPENING_MIN_TIME_MS`, turn speeds and tolerances on the real robot, and re-run the tests with the simulator parameters (`SimParams` in `sim_world.h`) adjusted to what you measure.
 

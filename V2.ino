@@ -1,0 +1,1617 @@
+// =============================================================================
+//  VERSION 2 - SMART maze solver (MPU gyro heading + ultrasonic fingerprints + maze graph)
+//  GENERATED FILE (host_test/make_single.py) - one self-contained sketch, no other files needed.
+//  Edit pins/thresholds in the "sensor_config" section below. Dummy pins: replace before use.
+//  Serial Monitor (115200): x = emergency stop, r = restart after stop/error.
+//  Does NOT contain the other version, so only this algorithm can drive the motors.
+// =============================================================================
+
+// =============================================================================
+//  section: sensor_config (declarations)
+// =============================================================================
+// =============================================================================
+//  sensor_config.h  -  SHARED hardware + sensor configuration
+//  Used by BOTH navigation algorithms (maze_original = V1, maze_smart = V2).
+//
+//  *** EVERY PIN BELOW IS A DUMMY PLACEHOLDER. Replace with the real wiring. ***
+//  Nothing else in the project contains a pin number.
+// =============================================================================
+#include <Arduino.h>
+#include <stdint.h>
+
+// ----------------------------- BUILD SWITCHES --------------------------------
+#ifndef SIMULATION_MODE
+#define SIMULATION_MODE 1      // 1 = virtual maze + virtual sensors, no hardware touched
+#endif
+#ifndef REAR_SENSOR_INSTALLED
+#define REAR_SENSOR_INSTALLED 0
+#endif
+#ifndef NAV_PREFER_LEFT
+#define NAV_PREFER_LEFT 0      // 0 = right-hand preference (default), 1 = left-hand
+#endif
+#ifndef SERIAL_BAUD
+#define SERIAL_BAUD 115200
+#endif
+
+// ----------------------------- BASIC TYPES -----------------------------------
+enum Dir : uint8_t { DIR_FRONT = 0, DIR_LEFT = 1, DIR_RIGHT = 2, DIR_BACK = 3, DIR_COUNT = 4 };
+enum WallState : uint8_t { WS_UNKNOWN = 0, WS_WALL = 1, WS_OPEN = 2 };
+
+// ----------------------------- DUMMY PINS ------------------------------------
+// Motor driver (TEMPORARY ASSUMPTION: generic dual H-bridge, 2 direction pins + 1 PWM pin per motor)
+static const uint8_t PIN_LEFT_MOTOR_DIR_A  = 4;   // DUMMY
+static const uint8_t PIN_LEFT_MOTOR_DIR_B  = 5;   // DUMMY
+static const uint8_t PIN_LEFT_MOTOR_PWM    = 3;   // DUMMY (must be a PWM-capable pin)
+static const uint8_t PIN_RIGHT_MOTOR_DIR_A = 7;   // DUMMY
+static const uint8_t PIN_RIGHT_MOTOR_DIR_B = 8;   // DUMMY
+static const uint8_t PIN_RIGHT_MOTOR_PWM   = 6;   // DUMMY (must be a PWM-capable pin)
+
+// Distance sensors (TEMPORARY ASSUMPTION: 2-wire trigger/echo ultrasonic modules)
+static const uint8_t PIN_FRONT_TRIG = 22;  // DUMMY
+static const uint8_t PIN_FRONT_ECHO = 23;  // DUMMY
+static const uint8_t PIN_LEFT_TRIG  = 24;  // DUMMY
+static const uint8_t PIN_LEFT_ECHO  = 25;  // DUMMY
+static const uint8_t PIN_RIGHT_TRIG = 26;  // DUMMY
+static const uint8_t PIN_RIGHT_ECHO = 27;  // DUMMY
+static const uint8_t PIN_REAR_TRIG  = 28;  // DUMMY (only used if REAR_SENSOR_INSTALLED)
+static const uint8_t PIN_REAR_ECHO  = 29;  // DUMMY
+
+// Manual emergency-stop push button (active LOW, internal pull-up)
+static const uint8_t PIN_ESTOP_BUTTON = 2; // DUMMY
+
+// MPU / IMU (used by V2 only). TEMPORARY ASSUMPTION: MPU-6050-compatible, I2C, address 0x68.
+// I2C pins are the board's default Wire pins - not set here.
+static const uint8_t IMU_I2C_ADDRESS   = 0x68;  // DUMMY / assumption
+static const int8_t  IMU_YAW_AXIS_SIGN = +1;    // +1 or -1: make "turning right (clockwise)" read positive
+// (assumes the chip is mounted flat so its Z axis is vertical; change imu_mpu.cpp if not)
+
+// ----------------------------- SENSOR TABLE ----------------------------------
+struct SensorCfg {
+  uint8_t trigPin, echoPin;
+  bool    installed;
+  float   wallCm;   // front/rear: "blocked" when <= wallCm.  sides: "wall" when <= wallCm
+  float   openCm;   // sides only: "open" when >= openCm. Between wallCm and openCm = hysteresis band
+  float   hystCm;   // front/rear only: blocked -> clear needs > wallCm + hystCm
+};
+// EXAMPLE VALUES - tune after real hardware is known.
+static const SensorCfg SENSOR_CFG[DIR_COUNT] = {
+  { PIN_FRONT_TRIG, PIN_FRONT_ECHO, true,  15.0f,  0.0f, 3.0f },   // FRONT
+  { PIN_LEFT_TRIG,  PIN_LEFT_ECHO,  true,  12.0f, 22.0f, 0.0f },   // LEFT
+  { PIN_RIGHT_TRIG, PIN_RIGHT_ECHO, true,  12.0f, 22.0f, 0.0f },   // RIGHT
+  { PIN_REAR_TRIG,  PIN_REAR_ECHO,  (REAR_SENSOR_INSTALLED != 0), 15.0f, 0.0f, 3.0f }, // BACK
+};
+
+static const float FRONT_SLOW_CM          = 30.0f;  // start slowing down at this front distance
+
+// Sensor filtering / validation
+static const float   SENSOR_MIN_VALID_CM  = 2.0f;
+static const float   SENSOR_MAX_VALID_CM  = 200.0f;
+static const bool    ECHO_TIMEOUT_MEANS_OPEN = true; // no echo => treat as "very far" (200 cm)
+static const uint32_t ULTRASONIC_TIMEOUT_US = 12000;  // ~2 m round trip
+#define SAMPLE_WINDOW 5                               // median window per sensor
+static const uint8_t MIN_VALID_SAMPLES    = 3;        // need >= this many valid samples in window
+static const uint16_t SENSOR_INTERVAL_MS  = 30;       // pause between full sensor sweeps
+static const uint16_t INTER_SENSOR_DELAY_MS = 5;      // pause between sensors (ultrasonic crosstalk)
+static const uint16_t MOTOR_SETTLE_MS     = 150;      // wait after stopping before measuring/turning
+
+// Motor / speed settings
+static const float   BASE_SPEED_PCT       = 50.0f;
+static const float   SLOW_SPEED_PCT       = 30.0f;
+static const float   TURN_SPEED_PCT       = 45.0f;
+static const int     PWM_MAX              = 255;
+static const int     MOTOR_MIN_PWM        = 0;      // PWM needed to overcome stiction (calibrate)
+static const bool    LEFT_MOTOR_REVERSED  = false;  // flip if the wheel runs backwards
+static const bool    RIGHT_MOTOR_REVERSED = false;
+static const float   LEFT_MOTOR_TRIM_PCT  = 0.0f;   // +/- percent to even out the two motors
+static const float   RIGHT_MOTOR_TRIM_PCT = 0.0f;
+
+// Calibration placeholders (MEASURE ON THE REAL ROBOT)
+static const float   FULL_SPEED_CM_PER_S  = 40.0f;  // robot speed at 100% (open-loop estimate!)
+static const uint16_t TURN_90_MS          = 450;    // V1 open-loop 90-degree pivot time at TURN_SPEED_PCT
+
+// Wall centering (shared by both algorithms)
+static const float   CENTER_TARGET_CM     = 10.0f;  // distance to keep from a single wall
+static const float   CENTER_KP_PCT_PER_CM = 3.0f;
+static const float   CENTER_MAX_PCT       = 15.0f;
+static const float   CENTER_DEADBAND_CM   = 1.0f;
+
+// Simulation geometry (only used in SIMULATION_MODE)
+static const float   SIM_CELL_CM          = 20.0f;
+
+// =============================================================================
+//  section: maze_smart_config (declarations)
+// =============================================================================
+// maze_smart_config.h - tuning for VERSION 2 (maze_smart + heading + memory + matching).
+// All values are EXAMPLES to be re-tuned on the real robot. Hardware pins/thresholds stay in sensor_config.h.
+
+// ---- gyro / heading ----
+static const uint16_t GYRO_CAL_SAMPLES     = 300;    // startup bias calibration (robot MUST be stationary)
+static const float    GYRO_CAL_MAX_STD_DPS = 0.8f;   // reject calibration if noise is larger (robot moving?)
+static const float    GYRO_DEADBAND_DPS    = 0.15f;  // ignore tiny rates after bias removal
+static const float    GYRO_FILTER_ALPHA    = 0.5f;   // 1 = no filtering, smaller = smoother
+static const float    GYRO_ZUPT_BLEND      = 0.5f;   // how strongly a stationary re-measurement updates the bias
+static const float    HEADING_SNAP_TOL_DEG = 20.0f;  // snap to nearest 90 deg (orthogonal maze assumption) if this close
+static const float    HEADING_CONF_TOL_DEG = 8.0f;   // snap error above this => heading "not confident"
+static const float    DRIFT_WARN_DEG       = 25.0f;  // warn when one snap corrects more than this
+
+// ---- closed-loop gyro turn ----
+static const float    TURN_SLOWDOWN_DEG    = 25.0f;  // switch to fine speed this far from the target
+static const float    TURN_FINE_SPEED_PCT  = 25.0f;
+static const float    TURN_STOP_LEAD_DEG   = 1.0f;   // stop this early to allow for coasting
+static const float    TURN_TOLERANCE_DEG   = 2.5f;   // acceptable final error
+static const uint8_t  TURN_FINE_PASSES     = 2;
+static const float    TURN_CLASS_90_TOL    = 15.0f;  // |rotation| within this of 90  => "90"
+static const float    TURN_CLASS_180_TOL   = 25.0f;  // within this of 180 => "180"
+
+// ---- corridor following / opening detection (TIME based, not distance!) ----
+static const uint16_t OPENING_MIN_TIME_MS  = 450;    // a side opening must persist this long at BASE speed
+                                                      // (re-tune if BASE_SPEED_PCT changes; it is NOT a distance)
+// ---- fingerprints ----
+static const float    FP_DIST_FREE_CM      = 6.0f;   // wall-distance differences below this are ignored (stop position varies)
+static const float    FP_DIST_TOL_CM       = 14.0f;  // differences >= this score 0 for that wall
+static const float    FP_W_PATTERN         = 0.60f;  // weight of the blocked/open pattern
+static const float    FP_W_DIST            = 0.40f;  // weight of the wall distances
+static const float    FP_UNKNOWN_PENALTY   = 0.05f;  // per slot that could not be compared
+static const float    FP_ROT_PENALTY_UNSURE= 0.25f;  // rotated matches are only allowed when the heading is NOT trusted; they cost this much
+static const float    FP_POSSIBLE_THRESH   = 0.60f;  // >= : "possible match" (never merged on this alone)
+static const float    FP_MATCH_THRESH      = 0.85f;  // >= : strong match
+static const float    FP_AMBIG_MARGIN      = 0.08f;  // best must beat the runner-up by this to be "unique"
+static const uint8_t  FP_MIN_COMPARABLE    = 3;      // slots that must be comparable
+
+// ---- maze memory / loops ----
+#define MAX_NODES 24                                  // RAM: ~36 bytes per node (864 bytes for 24 nodes)
+static const bool     CONFIRM_ON_SINGLE_STRONG_MATCH = false;  // false (safe): a place is only identified as an old one via a known edge
+                                                               // or after CONFIRM_STEPS consistent nodes. true: trust one strong unique match
+static const uint8_t  CONFIRM_STEPS        = 2;       // consecutive consistent nodes needed to confirm a "possible" match
+static const float    SELF_LOOP_MIN_ROT_DEG= 270.0f;  // an edge returning to its own start node must wind around >= this
+static const uint8_t  NO_DISCOVERY_LIMIT   = 14;      // node arrivals without anything new => loop recovery
+static const uint8_t  VISIT_LIMIT          = 12;      // one node visited this often => loop recovery
+#define ROUTE_HISTORY_LEN 32
+static const uint8_t  ROUTE_REPEAT_LEN     = 3;       // identical route-step sequence this long, seen twice => loop
+
+// =============================================================================
+//  section: platform (declarations)
+// =============================================================================
+// platform.h - time, delays, serial commands. In SIMULATION_MODE time is virtual and delayMs()
+// advances the simulated world.  All blocking waits in the project go through delayMs().
+
+void     platformInit();
+uint32_t nowMs();
+uint32_t nowUs();
+void     delayMs(uint32_t ms);                 // polls e-stop / serial / tick hook every step
+void     platformPoll();                       // also callable on its own
+void     platformSetTickHook(void (*fn)());    // called every poll step (V2 integrates the gyro here)
+bool     platformResetRequested();             // serial 'r'  (cleared when read)
+uint32_t platformRand();                       // small deterministic PRNG
+void     platformSeed(uint32_t s);
+
+// =============================================================================
+//  section: motor_control (declarations)
+// =============================================================================
+// motor_control.h - motor driver layer + emergency stop (shared by V1 and V2)
+
+void  motorsInit();
+void  setMotorSpeeds(float leftPct, float rightPct);  // -100..100 each (trim + reversal applied inside)
+void  motorForward(float pct);
+void  motorPivot(int8_t sign, float pct);             // sign +1 = clockwise (right), -1 = counter-clockwise
+void  motorStop();                                    // normal stop (coast)
+void  emergencyStop();                                // immediate stop + latch
+bool  emergencyStopLatched();
+void  emergencyStopClear();                           // only call from a deliberate reset
+float motorCmdLeft();                                 // last commanded values (before trim)
+float motorCmdRight();
+
+// =============================================================================
+//  section: sensor_manager (declarations)
+// =============================================================================
+// sensor_manager.h - ultrasonic reading, validation, median filtering, wall/open classification.
+// Shared by V1 and V2 (neither algorithm owns a driver).
+
+struct WallView {
+  WallState state[DIR_COUNT];   // WS_WALL (blocked) / WS_OPEN (clear/opening) / WS_UNKNOWN
+  float     dist[DIR_COUNT];    // filtered cm (valid only if distValid)
+  bool      distValid[DIR_COUNT];
+};
+
+void sensorsInit();
+void sensorsFlush();                  // forget old samples/states (call after turning)
+void sensorsReadAll();                // take ONE new sample from each installed sensor, then classify
+void sensorsFillWindow();             // SAMPLE_WINDOW fresh sweeps (robot should be stopped)
+const WallView& sensorsView();
+bool sensorsConfigOk(const char** why);   // sanity check of thresholds
+float wallCenteringCorrectionPct(const WallView& v);  // + = steer right, - = steer left
+
+// =============================================================================
+//  section: sim_world (declarations)
+// =============================================================================
+// sim_world.h - virtual maze, robot kinematics, ultrasonic sensors and gyro for SIMULATION_MODE.
+// Nothing here is used when SIMULATION_MODE == 0 (the calls are compiled but never made).
+
+struct SimParams {
+  float noiseCm       = 0.6f;    // +/- uniform noise on every ultrasonic reading
+  float dropoutProb   = 0.02f;   // probability a reading is invalid
+  float spikeProb     = 0.01f;   // probability of a wild reading
+  float turnRateErrPct= 0.0f;    // pivot turns faster(+)/slower(-) than calibrated (hurts open-loop V1 turns)
+  float gyroBiasDps   = 0.8f;    // constant gyro bias
+  float gyroNoiseDps  = 0.3f;    // gyro white noise (uniform +/-)
+  float gyroBiasWalk  = 0.001f;  // bias random walk, dps per sqrt(second)
+  float steerGain     = 1.0f;    // lateral cm moved per cm travelled per 100% wheel-speed difference
+  float robotRadiusCm = 3.0f;    // collision radius
+};
+
+SimParams& simParams();
+void     simInit(uint8_t mazeIndex, uint32_t seed = 12345);
+uint8_t  simMazeCount();
+const char* simMazeName(uint8_t i);
+bool     simMazeHasGoal(uint8_t i);
+void     simAdvance(uint32_t dtMs);          // integrate robot with the currently commanded motor speeds
+uint32_t simNowMs();
+float    simReadDistance(Dir d);             // cm, -1 = invalid reading
+bool     simReadGyroZ(float& dps);           // clockwise-positive deg/s
+bool     simGoalReached();
+uint16_t simCollisions();
+float    simTravelCm();
+void     simTruthCell(int& cx, int& cy);     // TEST ONLY: ground-truth cell of the robot
+void     simMazeInfo(int& w, int& h);
+void     simPose(float& px, float& py, float& pyaw);   // TEST ONLY
+bool     simCellOpen(int cx, int cy);
+
+// =============================================================================
+//  section: imu_mpu (declarations)
+// =============================================================================
+// imu_mpu.h - MPU driver (V2 only). Only this file pair talks to the IMU.
+// TEMPORARY ASSUMPTION: MPU-6050-compatible 6-axis part (gyro + accelerometer), I2C, mounted flat (Z = up).
+// NO magnetometer is assumed. Replace the register access if the real part differs.
+
+bool imuInit();
+bool imuReadGyroZ(float& dpsClockwise);   // degrees/second, clockwise (turning right) positive
+bool imuReadAccelMagnitudeG(float& g);    // |a| in g (stationary check only - cannot correct yaw)
+
+// =============================================================================
+//  section: heading_tracker (declarations)
+// =============================================================================
+// heading_tracker.h - gyro calibration, heading integration, 90-degree snapping, closed-loop turns (V2)
+//
+// Heading is an UNWRAPPED angle in degrees, 0 = the robot's start orientation, clockwise (right turns) positive.
+// Fusion note: an accelerometer cannot observe yaw (gravity is vertical) and no magnetometer is assumed, so
+// accelerometer/magnetometer fusion is NOT used for heading. Drift is limited instead by (a) bias calibration at
+// start, (b) zero-rate updates every time the robot is stopped, (c) snapping to the nearest 90 degrees at
+// nodes/after turns (assumes an orthogonal maze), and (d) reporting accumulated corrections.
+
+enum TurnClass : uint8_t { TURN_OTHER = 0, TURN_ABOUT_90 = 1, TURN_ABOUT_180 = 2 };
+struct TurnRecord {
+  float prevDeg, newDeg, rotationDeg;   // rotationDeg is signed: + clockwise
+  int8_t dir;                           // +1 right/clockwise requested, -1 left
+  TurnClass cls;
+  bool ok;
+};
+
+bool  headingCalibrate();               // stationary robot; false if the gyro is unusable/noisy
+void  headingUpdate();                  // integrate one gyro sample (hooked into delayMs via platformSetTickHook)
+void  headingZeroRateUpdate();          // call while stopped: refine the bias
+float headingDeg();
+uint8_t headingQuadrant();              // nearest 90 degrees, 0..3 relative to start (0=start direction, 1=right of it...)
+bool  headingSnap();                    // snap to nearest 90 if within tolerance; updates confidence + drift stats
+bool  headingConfident();
+float headingLastSnapErrorDeg();
+float headingDriftTotalDeg();           // sum of all snap corrections (signed)
+float headingBiasDps();
+bool  headingTurn(int8_t sign, float targetDeg, TurnRecord& rec);   // closed-loop pivot (blocking)
+const TurnRecord& headingLastTurn();
+
+// =============================================================================
+//  section: maze_memory (declarations)
+// =============================================================================
+// maze_memory.h - V2 maze graph: nodes = intersections / dead ends, edges = passages between them.
+//
+// World frame: quadrant 0..3 = start heading, +90, +180, +270 (clockwise). No physical coordinates are claimed.
+// Fingerprints are stored in the ROBOT frame (front/left/right/back + heading) and converted to the world frame
+// on demand, so the same intersection approached from another direction compares correctly.
+
+enum ExitStatus : uint8_t { EX_UNKNOWN = 0, EX_BLOCKED, EX_UNEXPLORED, EX_EXPLORED };
+static const int8_t TO_NONE = -1, TO_PENDING = -2;
+enum FpFlags : uint8_t { FPF_BACK_INFERRED = 1, FPF_HEADING_UNSURE = 2 };
+enum NodeType : uint8_t { NT_START = 0, NT_JUNCTION = 1, NT_DEAD_END = 2, NT_CORNER = 3 };
+
+struct Fingerprint {
+  uint8_t  dist[DIR_COUNT];     // cm, robot frame F,L,R,B (255 = no valid reading)
+  uint8_t  st[DIR_COUNT];       // WallState per direction (WS_UNKNOWN / WS_WALL / WS_OPEN)
+  uint8_t  hq;                  // heading quadrant when captured
+  uint8_t  prevQ;               // previous movement direction (quadrant), 255 = none
+  int16_t  headingDeci;         // heading in 0.1 degree
+  uint8_t  flags;
+};
+struct ExitInfo { uint8_t status; int8_t to; uint8_t corners; int8_t netQ; };   // netQ: net turn along the edge in quarter turns (+ = clockwise)
+struct Node {
+  Fingerprint fp;
+  ExitInfo ex[4];               // indexed by WORLD quadrant
+  uint8_t visits, type, chain;
+  int8_t  alias;                // >=0: merged into that node
+  int8_t  hyp;                  // possible-match hypothesis: "I might be this node" (-1 none)
+  int8_t  hypPrev;              // previous node in the hypothesis chain
+};
+
+void  memReset();
+uint8_t memCount();                       // allocated slots (including merged-away ones)
+uint8_t memRootCount();                   // distinct nodes after merging
+Node& memNode(int8_t id);
+int8_t memFind(int8_t id);                // follow alias links
+int8_t memNewNode(const Fingerprint& fp, NodeType t);   // -1 when full
+void  fpToWorld(const Fingerprint& fp, uint8_t ws[4], uint8_t wd[4]);
+uint8_t relToWorld(uint8_t hq, Dir rel);  // quadrant a robot-relative direction points to
+void  memInitExits(Node& n);              // exits from the fingerprint (back slot left for the caller)
+bool  memReconcile(int8_t id, const Fingerprint& obs);  // false = new observation contradicts stored exits
+bool  memMerge(int8_t a, int8_t b);       // alias a -> b ; false (and no change) if contradictory
+bool  memMergeMany(const int8_t* a, const int8_t* b, uint8_t n);   // atomic: merge a[i] -> b[i] for all i, or none
+int8_t memFirstHopToUnexplored(int8_t from, int8_t* target);   // quadrant of first exit toward nearest unexplored; -1 none
+uint8_t memUnexploredCount(int8_t id);
+void  memDump();
+
+// =============================================================================
+//  section: loop_detection (declarations)
+// =============================================================================
+// loop_detection.h - fingerprint similarity (rotation aware), arrival identification, route-history loop check (V2)
+
+struct MatchResult { float score; uint8_t rot; float second; };   // rot: rotation of b relative to a (0 = same world frame)
+MatchResult fpCompare(const Fingerprint& stored, const Fingerprint& observed, bool headingConfident);
+
+// STRONG = high score, unique among topologically possible nodes, heading trusted, no frame rotation.
+// Even a STRONG match is only evidence, never proof (unseen look-alike places may exist) - see maze_smart.cpp.
+enum MatchClass : uint8_t { MATCH_NONE = 0, MATCH_POSSIBLE = 1, MATCH_STRONG = 2 };
+struct IdentifyResult { MatchClass cls; int8_t node; float score; uint8_t rot; float second; uint8_t candidates; };
+
+// May the node `cand` be the place we just arrived at, coming from `prev` (leaving through its exit) and
+// entering `cand` through world quadrant `backQ` (the side we came from)?  Pure topology rule.
+bool arrivalTopologyOk(int8_t cand, int8_t prev, uint8_t backQ, float netRotDeg);
+
+// Compare an observation with every stored node and classify the best candidate.
+IdentifyResult identifyNode(const Fingerprint& obs, int8_t prev, bool headingConfident, float netRotDeg);
+
+// Route history ("sequence of intersections"), independent of turn counting
+void loopHistoryReset();
+void loopHistoryAdd(int8_t from, uint8_t exitQ, int8_t to);
+bool loopHistoryRepeated();     // the last ROUTE_REPEAT_LEN steps already occurred earlier as a block
+
+// =============================================================================
+//  section: maze_smart (declarations)
+// =============================================================================
+// maze_smart.h - VERSION 2 (SMART) navigation: MPU heading + ultrasonic fingerprints + maze graph.
+// Completely independent of maze_original.*; shares only the hardware layer (sensors, motors, platform).
+
+void        smartInit();
+void        smartStep();
+void        smartHalt();
+bool        smartFinished();
+const char* smartStateName();
+const char* smartOutcome();      // "RUNNING", "EXPLORATION COMPLETE", "STOPPED", or an error text
+
+// ---- optional observer (used by the host tests to compare decisions against simulator ground truth) ----
+enum SmartEvent : uint8_t { SEV_START = 1, SEV_NODE_NEW, SEV_NODE_KNOWN_EDGE, SEV_LOOP_CLOSURE, SEV_POSSIBLE_MATCH, SEV_MERGED };
+typedef void (*SmartHook)(uint8_t event, int8_t nodeA, int8_t nodeB);
+void smartSetHook(SmartHook h);
+
+struct SmartStats {
+  uint16_t arrivals, newNodes, knownEdgeArrivals, loopClosures, possibleMatches, merges, backtracks, corners, uturns,
+           inconsistencies, recoveries, loopsSuspected;
+};
+const SmartStats& smartStats();
+
+// =============================================================================
+//  section: motor_control (code)
+// =============================================================================
+static float cmdL = 0, cmdR = 0;
+static bool  estopLatched = false;
+
+static float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+#if !SIMULATION_MODE
+// The ONLY place that touches motor pins. TEMPORARY driver assumption: DIR_A/DIR_B + PWM per motor.
+static void writeMotorRaw(uint8_t a, uint8_t b, uint8_t pwmPin, float pct, bool reversed) {
+  if (reversed) pct = -pct;
+  if (pct > 0.5f)       { digitalWrite(a, HIGH); digitalWrite(b, LOW); }
+  else if (pct < -0.5f) { digitalWrite(a, LOW);  digitalWrite(b, HIGH); }
+  else                  { digitalWrite(a, LOW);  digitalWrite(b, LOW); analogWrite(pwmPin, 0); return; }
+  float mag = fabsf(pct) / 100.0f;
+  int pwm = MOTOR_MIN_PWM + (int)((PWM_MAX - MOTOR_MIN_PWM) * mag);
+  analogWrite(pwmPin, pwm > PWM_MAX ? PWM_MAX : pwm);
+}
+#endif
+
+void motorsInit() {
+#if !SIMULATION_MODE
+  uint8_t pins[] = { PIN_LEFT_MOTOR_DIR_A, PIN_LEFT_MOTOR_DIR_B, PIN_LEFT_MOTOR_PWM,
+                     PIN_RIGHT_MOTOR_DIR_A, PIN_RIGHT_MOTOR_DIR_B, PIN_RIGHT_MOTOR_PWM };
+  for (uint8_t i = 0; i < 6; i++) { pinMode(pins[i], OUTPUT); digitalWrite(pins[i], LOW); }
+  pinMode(PIN_ESTOP_BUTTON, INPUT_PULLUP);
+#endif
+  cmdL = cmdR = 0;
+}
+
+void setMotorSpeeds(float l, float r) {
+  if (estopLatched) l = r = 0;
+  l = clampf(l, -100, 100); r = clampf(r, -100, 100);
+  cmdL = l; cmdR = r;
+#if !SIMULATION_MODE
+  float tl = (l == 0) ? 0 : clampf(l + LEFT_MOTOR_TRIM_PCT * (l > 0 ? 1 : -1), -100, 100);
+  float tr = (r == 0) ? 0 : clampf(r + RIGHT_MOTOR_TRIM_PCT * (r > 0 ? 1 : -1), -100, 100);
+  writeMotorRaw(PIN_LEFT_MOTOR_DIR_A, PIN_LEFT_MOTOR_DIR_B, PIN_LEFT_MOTOR_PWM, tl, LEFT_MOTOR_REVERSED);
+  writeMotorRaw(PIN_RIGHT_MOTOR_DIR_A, PIN_RIGHT_MOTOR_DIR_B, PIN_RIGHT_MOTOR_PWM, tr, RIGHT_MOTOR_REVERSED);
+#endif
+}
+
+void motorForward(float pct) { setMotorSpeeds(pct, pct); }
+void motorPivot(int8_t sign, float pct) { setMotorSpeeds(sign * pct, -sign * pct); }
+void motorStop() { setMotorSpeeds(0, 0); }
+
+void emergencyStop() { estopLatched = true; setMotorSpeeds(0, 0); }
+bool emergencyStopLatched() { return estopLatched; }
+void emergencyStopClear() { estopLatched = false; }
+float motorCmdLeft() { return cmdL; }
+float motorCmdRight() { return cmdR; }
+
+// =============================================================================
+//  section: platform (code)
+// =============================================================================
+static void (*tickHook)() = 0;
+static bool    resetReq = false;
+static uint32_t rngState = 2463534242u;
+static const uint8_t POLL_STEP_MS = 2;
+
+void platformSeed(uint32_t s) { rngState = s ? s : 2463534242u; }
+uint32_t platformRand() { rngState ^= rngState << 13; rngState ^= rngState >> 17; rngState ^= rngState << 5; return rngState; }
+
+void platformInit() {
+  Serial.begin(SERIAL_BAUD);
+}
+void platformSetTickHook(void (*fn)()) { tickHook = fn; }
+bool platformResetRequested() { bool r = resetReq; resetReq = false; return r; }
+
+uint32_t nowMs() {
+#if SIMULATION_MODE
+  return simNowMs();
+#else
+  return millis();
+#endif
+}
+uint32_t nowUs() {
+#if SIMULATION_MODE
+  return simNowMs() * 1000UL;
+#else
+  return micros();
+#endif
+}
+
+void platformPoll() {
+#if !SIMULATION_MODE
+  if (digitalRead(PIN_ESTOP_BUTTON) == LOW) emergencyStop();
+#endif
+  while (Serial.available() > 0) {
+    int c = Serial.read();
+    if (c == 'x' || c == 'X') emergencyStop();
+    else if (c == 'r' || c == 'R') resetReq = true;
+  }
+  if (tickHook) tickHook();
+}
+
+void delayMs(uint32_t ms) {
+  uint32_t end = nowMs() + ms;
+  while (nowMs() < end) {
+    uint32_t left = end - nowMs();
+    uint32_t step = left < POLL_STEP_MS ? left : POLL_STEP_MS;
+#if SIMULATION_MODE
+    simAdvance(step);
+#else
+    delay(step);
+#endif
+    platformPoll();
+    if (emergencyStopLatched()) return;     // callers re-check the latch
+  }
+}
+
+// =============================================================================
+//  section: sensor_manager (code)
+// =============================================================================
+struct Channel {
+  float s[SAMPLE_WINDOW];     // raw samples, -1 = invalid
+  uint8_t head, filled;
+  float dist; bool valid;
+  WallState state;
+};
+static Channel ch[DIR_COUNT];
+static WallView view;
+
+// ---------------------------------------------------------------- raw reading
+static float readRawCm(Dir d) {
+#if SIMULATION_MODE
+  return simReadDistance(d);
+#else
+  // TEMPORARY ASSUMPTION: HC-SR04 style trigger/echo module, speed of sound 343 m/s.
+  const SensorCfg& c = SENSOR_CFG[d];
+  digitalWrite(c.trigPin, LOW);  delayMicroseconds(3);
+  digitalWrite(c.trigPin, HIGH); delayMicroseconds(10);
+  digitalWrite(c.trigPin, LOW);
+  unsigned long us = pulseIn(c.echoPin, HIGH, ULTRASONIC_TIMEOUT_US);
+  if (us == 0) return ECHO_TIMEOUT_MEANS_OPEN ? SENSOR_MAX_VALID_CM : -1.0f;
+  return (float)us * 0.01715f;               // us * 0.0343 / 2
+#endif
+}
+
+void sensorsInit() {
+#if !SIMULATION_MODE
+  for (uint8_t d = 0; d < DIR_COUNT; d++) {
+    if (!SENSOR_CFG[d].installed) continue;
+    pinMode(SENSOR_CFG[d].trigPin, OUTPUT);
+    pinMode(SENSOR_CFG[d].echoPin, INPUT);
+  }
+#endif
+  sensorsFlush();
+}
+
+void sensorsFlush() {
+  for (uint8_t d = 0; d < DIR_COUNT; d++) {
+    ch[d].head = ch[d].filled = 0; ch[d].dist = 0; ch[d].valid = false; ch[d].state = WS_UNKNOWN;
+    for (uint8_t i = 0; i < SAMPLE_WINDOW; i++) ch[d].s[i] = -1;
+    view.state[d] = WS_UNKNOWN; view.dist[d] = 0; view.distValid[d] = false;
+  }
+}
+
+static void pushSample(Channel& c, float v) {
+  if (!(v >= SENSOR_MIN_VALID_CM && v <= SENSOR_MAX_VALID_CM)) v = -1.0f;   // validation (also rejects NaN)
+  c.s[c.head] = v; c.head = (c.head + 1) % SAMPLE_WINDOW; if (c.filled < SAMPLE_WINDOW) c.filled++;
+  float tmp[SAMPLE_WINDOW]; uint8_t n = 0;
+  for (uint8_t i = 0; i < SAMPLE_WINDOW; i++) if (c.s[i] > 0) tmp[n++] = c.s[i];
+  if (n < MIN_VALID_SAMPLES) { c.valid = false; return; }
+  for (uint8_t i = 1; i < n; i++) { float k = tmp[i]; int j = i - 1; while (j >= 0 && tmp[j] > k) { tmp[j + 1] = tmp[j]; j--; } tmp[j + 1] = k; }
+  c.dist = (n & 1) ? tmp[n / 2] : 0.5f * (tmp[n / 2 - 1] + tmp[n / 2]);   // median rejects spikes
+  c.valid = true;
+}
+
+static void classify(uint8_t d) {
+  Channel& c = ch[d]; const SensorCfg& cfg = SENSOR_CFG[d];
+  if (!cfg.installed || !c.valid) { c.state = WS_UNKNOWN; return; }
+  float x = c.dist;
+  if (d == DIR_LEFT || d == DIR_RIGHT) {
+    // wall <= wallCm, open >= openCm, in between: HOLD previous state (hysteresis band)
+    if (x <= cfg.wallCm) c.state = WS_WALL;
+    else if (x >= cfg.openCm) c.state = WS_OPEN;
+    else if (c.state == WS_UNKNOWN) c.state = WS_WALL;       // conservative start
+  } else {
+    // front/rear: blocked <= wallCm ; clear only above wallCm + hysteresis
+    if (x <= cfg.wallCm) c.state = WS_WALL;
+    else if (x > cfg.wallCm + cfg.hystCm) c.state = WS_OPEN;
+    else if (c.state == WS_UNKNOWN) c.state = WS_WALL;
+  }
+}
+
+static void publish() {
+  for (uint8_t d = 0; d < DIR_COUNT; d++) {
+    view.state[d] = ch[d].state; view.dist[d] = ch[d].dist; view.distValid[d] = ch[d].valid;
+  }
+}
+
+void sensorsReadAll() {
+  for (uint8_t d = 0; d < DIR_COUNT; d++) {
+    if (!SENSOR_CFG[d].installed) continue;
+    pushSample(ch[d], readRawCm((Dir)d));
+    delayMs(INTER_SENSOR_DELAY_MS);
+  }
+  for (uint8_t d = 0; d < DIR_COUNT; d++) classify(d);
+  publish();
+}
+
+void sensorsFillWindow() {
+  for (uint8_t i = 0; i < SAMPLE_WINDOW; i++) { sensorsReadAll(); delayMs(SENSOR_INTERVAL_MS); }
+}
+
+const WallView& sensorsView() { return view; }
+
+bool sensorsConfigOk(const char** why) {
+  for (uint8_t d = DIR_LEFT; d <= DIR_RIGHT; d++)
+    if (SENSOR_CFG[d].openCm < SENSOR_CFG[d].wallCm + 3.0f) { *why = "side openCm must exceed wallCm by >= 3 cm (hysteresis band)"; return false; }
+  if (MIN_VALID_SAMPLES > SAMPLE_WINDOW) { *why = "MIN_VALID_SAMPLES > SAMPLE_WINDOW"; return false; }
+  if (SAMPLE_WINDOW > 9) { *why = "SAMPLE_WINDOW too large"; return false; }
+  return true;
+}
+
+float wallCenteringCorrectionPct(const WallView& v) {
+  bool lw = v.state[DIR_LEFT] == WS_WALL && v.distValid[DIR_LEFT];
+  bool rw = v.state[DIR_RIGHT] == WS_WALL && v.distValid[DIR_RIGHT];
+  float err;
+  if (lw && rw)  err = 0.5f * (v.dist[DIR_RIGHT] - v.dist[DIR_LEFT]);   // + : closer to left wall
+  else if (lw)   err = CENTER_TARGET_CM - v.dist[DIR_LEFT];
+  else if (rw)   err = v.dist[DIR_RIGHT] - CENTER_TARGET_CM;
+  else return 0;
+  if (fabsf(err) < CENTER_DEADBAND_CM) return 0;
+  float c = CENTER_KP_PCT_PER_CM * err;
+  return c > CENTER_MAX_PCT ? CENTER_MAX_PCT : (c < -CENTER_MAX_PCT ? -CENTER_MAX_PCT : c);
+}
+
+// =============================================================================
+//  section: sim_world (code)
+// =============================================================================
+// ---- generated maze tables (sim_mazes.h) ----
+// GENERATED by host_test/gen_mazes.py - do not edit by hand.
+
+static const char* const SIM_MAZE_0[] = {
+  "#########",
+  "#S     G#",
+  "#########",
+};
+static const char* const SIM_MAZE_1[] = {
+  "#########",
+  "#G      #",
+  "#### ####",
+  "#### ####",
+  "####S####",
+  "#########",
+};
+static const char* const SIM_MAZE_2[] = {
+  "#########",
+  "#### ####",
+  "#### ####",
+  "#### ####",
+  "#G      #",
+  "#### ####",
+  "#### ####",
+  "####S####",
+  "#########",
+};
+static const char* const SIM_MAZE_3[] = {
+  "###########",
+  "#### ######",
+  "#### ######",
+  "#S       G#",
+  "###########",
+};
+static const char* const SIM_MAZE_4[] = {
+  "#############",
+  "#           #",
+  "# #### #### #",
+  "# #### #### #",
+  "# ######### #",
+  "# ######### #",
+  "# ######### #",
+  "# ######### #",
+  "# ######### #",
+  "#           #",
+  "###### ######",
+  "######S######",
+  "#############",
+};
+static const char* const SIM_MAZE_5[] = {
+  "############",
+  "#         ##",
+  "# ### ### ##",
+  "# ### ### ##",
+  "#         G#",
+  "# ### ### ##",
+  "# ### ### ##",
+  "#S        ##",
+  "############",
+};
+static const char* const SIM_MAZE_6[] = {
+  "############",
+  "#         ##",
+  "# ### ### ##",
+  "# ### ### ##",
+  "#          #",
+  "# ### ### ##",
+  "# ### ### ##",
+  "#S        ##",
+  "############",
+};
+static const char* const SIM_MAZE_7[] = {
+  "############",
+  "############",
+  "####    ####",
+  "#### ## ####",
+  "#### ## ####",
+  "#S        G#",
+  "############",
+};
+static const char* const SIM_MAZE_8[] = {
+  "#############",
+  "### ### #####",
+  "### ###   ###",
+  "### ### #####",
+  "#S         G#",
+  "##### #######",
+  "##### #######",
+  "##### #######",
+  "#############",
+};
+static const char* const SIM_MAZE_9[] = {
+  "#############",
+  "#### ### ####",
+  "#### ### ####",
+  "#S         G#",
+  "#############",
+};
+
+struct SimMazeDef { const char* name; uint8_t w, h; const char* const* rows; uint8_t startHeading; bool hasGoal; };
+static const SimMazeDef SIM_MAZES[] = {
+  { "corridor", 9, 3, SIM_MAZE_0, 1, true },
+  { "t_junction", 9, 6, SIM_MAZE_1, 0, true },
+  { "four_way", 9, 9, SIM_MAZE_2, 0, true },
+  { "dead_end_branch", 11, 5, SIM_MAZE_3, 1, true },
+  { "circular_ring", 13, 13, SIM_MAZE_4, 0, false },
+  { "multi_loop_goal", 12, 9, SIM_MAZE_5, 0, true },
+  { "multi_loop_explore", 12, 9, SIM_MAZE_6, 0, false },
+  { "loop_back_to_junction", 12, 7, SIM_MAZE_7, 1, true },
+  { "backtracking_tree", 13, 9, SIM_MAZE_8, 1, true },
+  { "similar_junctions", 13, 5, SIM_MAZE_9, 1, true },
+};
+static const uint8_t SIM_MAZE_COUNT = 10;
+
+static SimParams P;
+static const SimMazeDef* maze = &SIM_MAZES[0];
+static float x, y, yaw;                 // cm, cm, degrees clockwise from "up" on the map
+static uint32_t tMs;
+static bool goal, inCollision;
+static uint16_t collisions;
+static float travel, trueRate, simGyroBias;
+static uint32_t rng;
+
+SimParams& simParams() { return P; }
+uint8_t simMazeCount() { return SIM_MAZE_COUNT; }
+const char* simMazeName(uint8_t i) { return SIM_MAZES[i].name; }
+bool simMazeHasGoal(uint8_t i) { return SIM_MAZES[i].hasGoal; }
+uint32_t simNowMs() { return tMs; }
+bool simGoalReached() { return goal; }
+uint16_t simCollisions() { return collisions; }
+float simTravelCm() { return travel; }
+void simMazeInfo(int& w, int& h) { w = maze->w; h = maze->h; }
+
+static uint32_t rnd() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; }
+static float urand() { return (rnd() & 0xFFFFFF) / 16777216.0f; }          // [0,1)
+static float srand_(float a) { return (urand() * 2.0f - 1.0f) * a; }        // [-a,a)
+
+static char cellAt(int cx, int cy) {
+  if (cx < 0 || cy < 0 || cx >= maze->w || cy >= maze->h) return '#';
+  return maze->rows[cy][cx];
+}
+bool simCellOpen(int cx, int cy) { return cellAt(cx, cy) != '#'; }
+static bool wallAt(float px, float py) { return cellAt((int)floorf(px / SIM_CELL_CM), (int)floorf(py / SIM_CELL_CM)) == '#'; }
+
+void simTruthCell(int& cx, int& cy) { cx = (int)floorf(x / SIM_CELL_CM); cy = (int)floorf(y / SIM_CELL_CM); }
+
+void simInit(uint8_t idx, uint32_t seed) {
+  if (idx >= SIM_MAZE_COUNT) idx = 0;
+  maze = &SIM_MAZES[idx];
+  for (int cy = 0; cy < maze->h; cy++)
+    for (int cx = 0; cx < maze->w; cx++)
+      if (maze->rows[cy][cx] == 'S') { x = (cx + 0.5f) * SIM_CELL_CM; y = (cy + 0.5f) * SIM_CELL_CM; }
+  yaw = maze->startHeading * 90.0f;
+  tMs = 0; goal = false; inCollision = false; collisions = 0; travel = 0; trueRate = 0;
+  rng = seed ? seed : 1; simGyroBias = P.gyroBiasDps;
+}
+
+static bool robotHitsWall(float px, float py) {
+  float r = P.robotRadiusCm;
+  return wallAt(px + r, py) || wallAt(px - r, py) || wallAt(px, py + r) || wallAt(px, py - r);
+}
+
+void simAdvance(uint32_t dtMs) {
+  float dt = dtMs / 1000.0f;
+  float l = motorCmdLeft(), r = motorCmdRight();
+  // pivot rotation: calibrated so that +/-TURN_SPEED_PCT for TURN_90_MS gives 90 degrees (before turnRateErr)
+  float dpsPerPct = (90000.0f / TURN_90_MS) / TURN_SPEED_PCT * (1.0f + P.turnRateErrPct / 100.0f);
+  trueRate = 0;
+  if (l * r < 0) { trueRate = 0.5f * (l - r) * dpsPerPct; yaw += trueRate * dt; }
+  // translation (+ kinematic lateral steering from a wheel-speed difference)
+  if (l * r >= 0) {
+    float avg = 0.5f * (l + r);
+    float dist = avg / 100.0f * FULL_SPEED_CM_PER_S * dt;
+    if (dist != 0) {
+      float lat = (l - r) / 100.0f * dist * P.steerGain;
+      float a = yaw * 0.0174532925f;
+      float fx = sinf(a), fy = -cosf(a), rx = -fy, ry = fx;     // forward and right vectors
+      float nx = x + fx * dist + rx * lat, ny = y + fy * dist + ry * lat;
+      if (robotHitsWall(nx, ny)) { if (!inCollision) { collisions++; inCollision = true; } }
+      else { inCollision = false; travel += fabsf(dist); x = nx; y = ny; }
+    }
+  }
+  simGyroBias += srand_(1.0f) * P.gyroBiasWalk * sqrtf(dt) * 1.7f;
+  tMs += dtMs;
+  if (cellAt((int)floorf(x / SIM_CELL_CM), (int)floorf(y / SIM_CELL_CM)) == 'G') goal = true;
+}
+
+float simReadDistance(Dir d) {
+  static const float OFFSET[4] = { 0.0f, -90.0f, 90.0f, 180.0f };   // F, L, R, B (clockwise-positive yaw)
+  float a = (yaw + OFFSET[d]) * 0.0174532925f;
+  float dx = sinf(a), dy = -cosf(a), dist = 0;
+  while (dist < SENSOR_MAX_VALID_CM) {
+    if (wallAt(x + dx * dist, y + dy * dist)) break;
+    dist += 0.5f;
+  }
+  if (dist >= SENSOR_MAX_VALID_CM) dist = SENSOR_MAX_VALID_CM;
+  float u = urand();
+  if (u < P.dropoutProb) return -1.0f;
+  if (u < P.dropoutProb + P.spikeProb) return 3.0f + urand() * 150.0f;
+  float out = dist + srand_(P.noiseCm);
+  if (dist >= SENSOR_MAX_VALID_CM) return SENSOR_MAX_VALID_CM;   // no echo => sensor reports max range
+  return out < SENSOR_MIN_VALID_CM ? SENSOR_MIN_VALID_CM : out;
+}
+
+bool simReadGyroZ(float& dps) { dps = trueRate + simGyroBias + srand_(P.gyroNoiseDps); return true; }
+
+void simPose(float& px, float& py, float& pyaw) { px = x; py = y; pyaw = yaw; }
+
+// =============================================================================
+//  section: imu_mpu (code)
+// =============================================================================
+#if !SIMULATION_MODE
+#include <Wire.h>
+static bool wr(uint8_t reg, uint8_t val) { Wire.beginTransmission(IMU_I2C_ADDRESS); Wire.write(reg); Wire.write(val); return Wire.endTransmission() == 0; }
+static bool rd(uint8_t reg, uint8_t* buf, uint8_t n) {
+  Wire.beginTransmission(IMU_I2C_ADDRESS); Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((int)IMU_I2C_ADDRESS, (int)n) != n) return false;
+  for (uint8_t i = 0; i < n; i++) buf[i] = Wire.read();
+  return true;
+}
+#endif
+
+bool imuInit() {
+#if SIMULATION_MODE
+  return true;
+#else
+  Wire.begin(); Wire.setClock(400000);
+  uint8_t who = 0;
+  if (!rd(0x75, &who, 1)) return false;           // WHO_AM_I: reachable?  (value differs between MPU variants - not checked)
+  return wr(0x6B, 0x00)                            // wake up
+      && wr(0x1B, 0x00)                            // gyro full scale +/-250 deg/s -> 131 LSB per deg/s
+      && wr(0x1C, 0x00)                            // accel +/-2 g -> 16384 LSB per g
+      && wr(0x1A, 0x03);                           // digital low-pass ~44 Hz
+#endif
+}
+
+bool imuReadGyroZ(float& dps) {
+#if SIMULATION_MODE
+  return simReadGyroZ(dps);
+#else
+  uint8_t b[2];
+  if (!rd(0x47, b, 2)) return false;               // GYRO_ZOUT
+  int16_t raw = (int16_t)((b[0] << 8) | b[1]);
+  dps = IMU_YAW_AXIS_SIGN * (raw / 131.0f);
+  return true;
+#endif
+}
+
+bool imuReadAccelMagnitudeG(float& g) {
+#if SIMULATION_MODE
+  g = 1.0f; return true;
+#else
+  uint8_t b[6];
+  if (!rd(0x3B, b, 6)) return false;
+  float ax = (int16_t)((b[0] << 8) | b[1]) / 16384.0f, ay = (int16_t)((b[2] << 8) | b[3]) / 16384.0f, az = (int16_t)((b[4] << 8) | b[5]) / 16384.0f;
+  g = sqrtf(ax * ax + ay * ay + az * az); return true;
+#endif
+}
+
+// =============================================================================
+//  section: heading_tracker (code)
+// =============================================================================
+static float heading = 0, bias = 0, rateF = 0, driftTotal = 0, lastSnapErr = 0;
+static bool calibrated = false, confident = false;
+static uint32_t lastUs = 0;
+static TurnRecord lastTurn;
+
+float headingDeg() { return heading; }
+float headingBiasDps() { return bias; }
+float headingDriftTotalDeg() { return driftTotal; }
+float headingLastSnapErrorDeg() { return lastSnapErr; }
+bool  headingConfident() { return calibrated && confident; }
+const TurnRecord& headingLastTurn() { return lastTurn; }
+
+uint8_t headingQuadrant() { return (uint8_t)(((int)floorf(heading / 90.0f + 0.5f)) & 3); }
+
+// ---------------------------------------------------------------- calibration
+bool headingCalibrate() {
+  for (uint8_t attempt = 0; attempt < 3; attempt++) {
+    double sum = 0, sum2 = 0; uint16_t n = 0;
+    for (uint16_t i = 0; i < GYRO_CAL_SAMPLES; i++) {
+      float g; if (imuReadGyroZ(g)) { sum += g; sum2 += (double)g * g; n++; }
+      delayMs(2);
+    }
+    if (n < GYRO_CAL_SAMPLES / 2) continue;
+    float mean = (float)(sum / n), var = (float)(sum2 / n - (double)mean * mean);
+    float sd = sqrtf(var > 0 ? var : 0);
+    float accG = 1.0f; imuReadAccelMagnitudeG(accG);                   // sanity: stationary and upright
+    if (sd > GYRO_CAL_MAX_STD_DPS || fabsf(accG - 1.0f) > 0.25f) { Serial.println(F("GYRO CAL: robot not stationary, retrying")); continue; }
+    bias = mean; heading = 0; rateF = 0; driftTotal = 0; lastSnapErr = 0;
+    lastUs = nowUs(); calibrated = true; confident = true;
+    Serial.print(F("GYRO CAL OK: bias=")); Serial.print(bias, 3); Serial.print(F(" dps, noise sd=")); Serial.println(sd, 3);
+    return true;
+  }
+  calibrated = false; confident = false;
+  return false;
+}
+
+// ---------------------------------------------------------------- integration
+void headingUpdate() {
+  if (!calibrated) return;
+  uint32_t now = nowUs(); float dt = (now - lastUs) * 1e-6f;
+  if (dt <= 0) return;
+  lastUs = now;
+  float g;
+  if (!imuReadGyroZ(g)) { confident = false; return; }                 // missed sample: heading no longer trusted
+  float r = g - bias;
+  rateF += GYRO_FILTER_ALPHA * (r - rateF);                            // light low-pass
+  float use = (fabsf(rateF) < GYRO_DEADBAND_DPS) ? 0.0f : rateF;       // deadband
+  heading += use * dt;
+}
+
+void headingZeroRateUpdate() {                                         // zero-velocity update while stopped
+  if (!calibrated) return;
+  double sum = 0, sum2 = 0; uint8_t n = 0;
+  for (uint8_t i = 0; i < 40; i++) { float g; if (imuReadGyroZ(g)) { sum += g; sum2 += (double)g * g; n++; } delayMs(2); }
+  if (n < 20) return;
+  float mean = (float)(sum / n), var = (float)(sum2 / n - (double)mean * mean);
+  if (sqrtf(var > 0 ? var : 0) > GYRO_CAL_MAX_STD_DPS) return;         // not really stationary: ignore
+  if (fabsf(mean - bias) > 3.0f) return;                               // implausible jump: ignore
+  bias += GYRO_ZUPT_BLEND * (mean - bias);
+}
+
+// ---------------------------------------------------------------- snapping / drift
+bool headingSnap() {
+  float q = floorf(heading / 90.0f + 0.5f);
+  float err = heading - q * 90.0f;
+  if (fabsf(err) <= HEADING_SNAP_TOL_DEG) {
+    if (fabsf(err) > DRIFT_WARN_DEG * 0.5f) { Serial.print(F("HEADING: large snap correction ")); Serial.println(err, 1); }
+    driftTotal += err; lastSnapErr = err; heading = q * 90.0f;
+    confident = fabsf(err) <= HEADING_CONF_TOL_DEG;
+    return true;
+  }
+  lastSnapErr = err; confident = false;                                // far from any axis: do NOT force it
+  Serial.print(F("HEADING UNCERTAIN: off-axis by ")); Serial.print(err, 1); Serial.println(F(" deg"));
+  return false;
+}
+
+// ---------------------------------------------------------------- closed-loop turn
+static TurnClass classify(float rot) {
+  float a = fabsf(rot);
+  if (fabsf(a - 90.0f) <= TURN_CLASS_90_TOL) return TURN_ABOUT_90;
+  if (fabsf(a - 180.0f) <= TURN_CLASS_180_TOL) return TURN_ABOUT_180;
+  return TURN_OTHER;
+}
+
+bool headingTurn(int8_t sign, float target, TurnRecord& rec) {
+  motorStop(); delayMs(MOTOR_SETTLE_MS);
+  float start = heading; rec.prevDeg = start; rec.dir = sign; rec.ok = true;
+  uint32_t t0 = nowMs(), timeout = 2500 + (uint32_t)(target * 25.0f);
+  // phase 1: fast, then fine speed, stop slightly early
+  while (true) {
+    if (emergencyStopLatched()) { rec.ok = false; break; }
+    float rotated = (heading - start) * sign, remaining = target - rotated;
+    if (remaining <= TURN_STOP_LEAD_DEG) break;
+    if (nowMs() - t0 > timeout) { rec.ok = false; break; }
+    motorPivot(sign, remaining > TURN_SLOWDOWN_DEG ? TURN_SPEED_PCT : TURN_FINE_SPEED_PCT);
+    delayMs(2);
+  }
+  motorStop(); delayMs(MOTOR_SETTLE_MS);
+  // phase 2: fine correction passes (either direction) until within tolerance
+  for (uint8_t pass = 0; pass < TURN_FINE_PASSES && rec.ok && !emergencyStopLatched(); pass++) {
+    float err = target - (heading - start) * sign;                     // + : under-rotated
+    if (fabsf(err) <= TURN_TOLERANCE_DEG) break;
+    int8_t s = err > 0 ? sign : -sign; uint32_t t1 = nowMs();
+    while (fabsf(target - (heading - start) * sign) > TURN_TOLERANCE_DEG * 0.5f && nowMs() - t1 < 1500 && !emergencyStopLatched()) {
+      float e2 = target - (heading - start) * sign;
+      if ((e2 > 0) != (err > 0)) break;                                // crossed the target
+      motorPivot(s, TURN_FINE_SPEED_PCT); delayMs(2);
+    }
+    motorStop(); delayMs(MOTOR_SETTLE_MS);
+  }
+  rec.newDeg = heading; rec.rotationDeg = heading - start; rec.cls = classify(rec.rotationDeg);
+  if (fabsf(target - rec.rotationDeg * sign) > TURN_TOLERANCE_DEG * 2.0f) rec.ok = false;
+  lastTurn = rec;
+  Serial.print(F("TURN RECORD: prev=")); Serial.print(rec.prevDeg, 1); Serial.print(F(" new=")); Serial.print(rec.newDeg, 1);
+  Serial.print(F(" rot=")); Serial.print(rec.rotationDeg, 1); Serial.print(rec.dir > 0 ? F(" RIGHT ") : F(" LEFT "));
+  Serial.println(rec.cls == TURN_ABOUT_90 ? F("~90") : (rec.cls == TURN_ABOUT_180 ? F("~180") : F("OTHER ANGLE")));
+  return rec.ok && !emergencyStopLatched();
+}
+
+// =============================================================================
+//  section: maze_memory (code)
+// =============================================================================
+static Node nodes[MAX_NODES];
+static uint8_t count = 0;
+
+void memReset() { count = 0; }
+uint8_t memCount() { return count; }
+Node& memNode(int8_t id) { return nodes[id]; }
+int8_t memFind(int8_t id) { while (id >= 0 && nodes[id].alias >= 0) id = nodes[id].alias; return id; }
+uint8_t memRootCount() { uint8_t n = 0; for (uint8_t i = 0; i < count; i++) if (nodes[i].alias < 0) n++; return n; }
+
+uint8_t relToWorld(uint8_t hq, Dir rel) {
+  static const uint8_t off[4] = { 0, 3, 1, 2 };            // F, L, R, B
+  return (hq + off[rel]) & 3;
+}
+
+void fpToWorld(const Fingerprint& fp, uint8_t ws[4], uint8_t wd[4]) {
+  for (uint8_t q = 0; q < 4; q++) { ws[q] = WS_UNKNOWN; wd[q] = 255; }
+  for (uint8_t d = 0; d < DIR_COUNT; d++) { uint8_t q = relToWorld(fp.hq, (Dir)d); ws[q] = fp.st[d]; wd[q] = fp.dist[d]; }
+}
+
+int8_t memNewNode(const Fingerprint& fp, NodeType t) {
+  if (count >= MAX_NODES) return -1;
+  Node& n = nodes[count];
+  n.fp = fp; n.visits = 0; n.type = t; n.chain = 0; n.alias = -1; n.hyp = -1; n.hypPrev = -1;
+  for (uint8_t q = 0; q < 4; q++) { n.ex[q].status = EX_UNKNOWN; n.ex[q].to = TO_NONE; n.ex[q].corners = 0; n.ex[q].netQ = 0; }
+  memInitExits(n);
+  return (int8_t)count++;
+}
+
+void memInitExits(Node& n) {
+  uint8_t ws[4], wd[4]; fpToWorld(n.fp, ws, wd);
+  for (uint8_t q = 0; q < 4; q++) {
+    if (n.ex[q].status != EX_UNKNOWN) continue;
+    n.ex[q].status = ws[q] == WS_WALL ? EX_BLOCKED : (ws[q] == WS_OPEN ? EX_UNEXPLORED : EX_UNKNOWN);
+  }
+}
+
+bool memReconcile(int8_t id, const Fingerprint& obs) {
+  Node& n = nodes[memFind(id)]; uint8_t ws[4], wd[4]; fpToWorld(obs, ws, wd);
+  bool ok = true;
+  for (uint8_t q = 0; q < 4; q++) {
+    ExitInfo& e = n.ex[q];
+    if (ws[q] == WS_UNKNOWN) continue;
+    if (e.status == EX_UNKNOWN) e.status = ws[q] == WS_WALL ? EX_BLOCKED : EX_UNEXPLORED;
+    else if (e.status == EX_BLOCKED && ws[q] == WS_OPEN) ok = false;
+    else if ((e.status == EX_UNEXPLORED || e.status == EX_EXPLORED) && ws[q] == WS_WALL) ok = false;
+  }
+  return ok;
+}
+
+bool memMergeMany(const int8_t* a, const int8_t* b, uint8_t n) {
+  // Atomic: all pairs are merged together or none is. Aliases are set first so that exits which lead to
+  // nodes that are themselves being merged compare as equal (needed for hypothesis chains).
+  int8_t ra[8], rb[8]; bool did[8];
+  if (n > 8) return false;
+  for (uint8_t i = 0; i < n; i++) { ra[i] = memFind(a[i]); rb[i] = memFind(b[i]); did[i] = false; }
+  for (uint8_t i = 0; i < n; i++) {
+    if (memFind(ra[i]) == memFind(rb[i])) continue;
+    int8_t x = memFind(ra[i]), y = memFind(rb[i]);
+    nodes[x].alias = y; ra[i] = x; rb[i] = y; did[i] = true;
+  }
+  bool ok = true;
+  for (uint8_t i = 0; i < n && ok; i++) {
+    if (!did[i]) continue;
+    const Node &A = nodes[ra[i]], &B = nodes[memFind(rb[i])];
+    for (uint8_t q = 0; q < 4 && ok; q++) {
+      const ExitInfo &x = A.ex[q], &y = B.ex[q];
+      bool xo = x.status == EX_UNEXPLORED || x.status == EX_EXPLORED, yo = y.status == EX_UNEXPLORED || y.status == EX_EXPLORED;
+      if ((x.status == EX_BLOCKED && yo) || (y.status == EX_BLOCKED && xo)) ok = false;
+      else if (x.status == EX_EXPLORED && y.status == EX_EXPLORED && x.to >= 0 && y.to >= 0 && memFind(x.to) != memFind(y.to)) ok = false;
+    }
+  }
+  if (!ok) { for (uint8_t i = 0; i < n; i++) if (did[i]) nodes[ra[i]].alias = -1; return false; }
+  for (uint8_t i = 0; i < n; i++) {
+    if (!did[i]) continue;
+    Node& A = nodes[ra[i]]; Node& B = nodes[memFind(rb[i])];
+    for (uint8_t q = 0; q < 4; q++) {
+      const ExitInfo x = A.ex[q]; ExitInfo& y = B.ex[q];
+      if (x.status == EX_EXPLORED) { if (y.status != EX_EXPLORED) y = x; else if (y.to < 0) y.to = x.to; }
+      else if (y.status == EX_UNKNOWN) y.status = x.status;
+    }
+    B.visits += A.visits; A.hyp = -1; A.hypPrev = -1;
+    if (B.hyp == ra[i]) B.hyp = -1;
+  }
+  return true;
+}
+bool memMerge(int8_t a, int8_t b) { return memMergeMany(&a, &b, 1); }
+
+uint8_t memUnexploredCount(int8_t id) {
+  Node& n = nodes[memFind(id)]; uint8_t c = 0;
+  for (uint8_t q = 0; q < 4; q++) if (n.ex[q].status == EX_UNEXPLORED) c++;
+  return c;
+}
+
+// Breadth-first search over explored edges to the nearest OTHER node that still has an unexplored exit.
+int8_t memFirstHopToUnexplored(int8_t from, int8_t* target) {
+  from = memFind(from);
+  int8_t firstHop[MAX_NODES], queue[MAX_NODES]; bool seen[MAX_NODES];
+  for (uint8_t i = 0; i < MAX_NODES; i++) { seen[i] = false; firstHop[i] = -1; }
+  uint8_t qh = 0, qt = 0; queue[qt++] = from; seen[from] = true;
+  while (qh < qt) {
+    int8_t u = queue[qh++];
+    if (u != from && memUnexploredCount(u) > 0) { if (target) *target = u; return firstHop[u]; }
+    for (uint8_t q = 0; q < 4; q++) {
+      const ExitInfo& e = nodes[u].ex[q];
+      if (e.status != EX_EXPLORED || e.to < 0) continue;
+      int8_t v = memFind(e.to);
+      if (v < 0 || seen[v]) continue;
+      seen[v] = true; firstHop[v] = (u == from) ? (int8_t)q : firstHop[u]; queue[qt++] = v;
+    }
+  }
+  return -1;
+}
+
+void memDump() {
+  static const char* sN[] = { "?", "X", "o", "E" };
+  Serial.println(F("--- MAZE GRAPH ---"));
+  for (uint8_t i = 0; i < count; i++) {
+    const Node& n = nodes[i];
+    Serial.print(F("node ")); Serial.print((int)i);
+    if (n.alias >= 0) { Serial.print(F(" -> merged into ")); Serial.println((int)n.alias); continue; }
+    Serial.print(n.type == NT_START ? F(" START") : (n.type == NT_DEAD_END ? F(" DEADEND") : (n.type == NT_CORNER ? F(" CORNER") : F(" JUNCTION"))));
+    Serial.print(F(" visits=")); Serial.print((int)n.visits); Serial.print(F(" exits[N,E,S,W rel.start]="));
+    for (uint8_t q = 0; q < 4; q++) {
+      Serial.print(sN[n.ex[q].status]);
+      if (n.ex[q].status == EX_EXPLORED && n.ex[q].to >= 0) { Serial.print('>'); Serial.print((int)memFind(n.ex[q].to)); }
+      Serial.print(' ');
+    }
+    Serial.println();
+  }
+}
+
+// =============================================================================
+//  section: loop_detection (code)
+// =============================================================================
+// ------------------------------------------------------------------ similarity
+// Compare slot i of A with slot (i+rot) of B in the WORLD frame.
+//  * the blocked/open pattern must agree on every slot that both sides measured (hard gate)
+//  * wall distances only matter where BOTH are walls, and differences up to FP_DIST_FREE_CM are ignored
+//    because the stopping position varies; open directions are never compared by distance
+static float compareAtRot(const uint8_t* wsA, const uint8_t* wdA, const uint8_t* wsB, const uint8_t* wdB, uint8_t rot) {
+  uint8_t comparable = 0, unknownPairs = 0, wallPairs = 0; float closeness = 0;
+  for (uint8_t i = 0; i < 4; i++) {
+    uint8_t j = (i + rot) & 3;
+    bool ka = wsA[i] != WS_UNKNOWN, kb = wsB[j] != WS_UNKNOWN;
+    if (!ka || !kb) { unknownPairs++; continue; }
+    comparable++;
+    if (wsA[i] != wsB[j]) return 0.0f;
+    if (wsA[i] == WS_WALL && wdA[i] != 255 && wdB[j] != 255) {
+      wallPairs++;
+      float diff = fabsf((float)wdA[i] - (float)wdB[j]);
+      float c = 1.0f - (diff - FP_DIST_FREE_CM) / (FP_DIST_TOL_CM - FP_DIST_FREE_CM);
+      closeness += c > 1 ? 1 : (c < 0 ? 0 : c);
+    }
+  }
+  if (comparable < FP_MIN_COMPARABLE) return 0.0f;
+  float dist = wallPairs ? closeness / wallPairs : 1.0f;
+  float s = FP_W_PATTERN + FP_W_DIST * dist - FP_UNKNOWN_PENALTY * unknownPairs;
+  return s < 0 ? 0 : s;
+}
+
+MatchResult fpCompare(const Fingerprint& a, const Fingerprint& b, bool hc) {
+  uint8_t wsA[4], wdA[4], wsB[4], wdB[4];
+  fpToWorld(a, wsA, wdA); fpToWorld(b, wsB, wdB);
+  MatchResult r; r.score = -1; r.second = -1; r.rot = 0;
+  for (uint8_t rot = 0; rot < 4; rot++) {
+    float s = compareAtRot(wsA, wdA, wsB, wdB, rot);
+    if (s > 0 && rot != 0) s = hc ? 0.0f : s - FP_ROT_PENALTY_UNSURE;   // rotated match = the two headings disagree:
+                                                                        // impossible if the gyro heading is trusted
+    if (s > r.score) { r.second = r.score; r.score = s; r.rot = rot; }
+    else if (s > r.second) r.second = s;
+  }
+  if (r.score < 0) r.score = 0;
+  if (r.second < 0) r.second = 0;
+  return r;
+}
+
+// ------------------------------------------------------------------ topology rule
+bool arrivalTopologyOk(int8_t cand, int8_t prev, uint8_t backQ, float netRot) {
+  cand = memFind(cand); prev = memFind(prev);
+  const ExitInfo& be = memNode(cand).ex[backQ];
+  if (be.status == EX_BLOCKED) return false;                          // we just walked in through it
+  if (be.status == EX_EXPLORED) {                                      // already used: must lead back to where we came from
+    if (be.to < 0 || memFind(be.to) != prev) return false;
+  }
+  if (cand == prev && fabsf(netRot) < SELF_LOOP_MIN_ROT_DEG) return false;   // an edge back to its own node must wind around
+  return true;
+}
+
+IdentifyResult identifyNode(const Fingerprint& obs, int8_t prev, bool hc, float netRot) {
+  IdentifyResult res; res.cls = MATCH_NONE; res.node = -1; res.score = 0; res.rot = 0; res.second = 0; res.candidates = 0;
+  uint8_t backQ = (obs.hq + 2) & 3;
+  float best = -1, second = -1; int8_t bestId = -1; uint8_t bestRot = 0;
+  for (uint8_t i = 0; i < memCount(); i++) {
+    if (memNode(i).alias >= 0) continue;
+    MatchResult m = fpCompare(memNode(i).fp, obs, hc);
+    if (m.score < FP_POSSIBLE_THRESH) continue;
+    if (!arrivalTopologyOk(i, prev, backQ, netRot)) continue;
+    res.candidates++;
+    if (m.score > best) { second = best; best = m.score; bestId = i; bestRot = m.rot; }
+    else if (m.score > second) second = m.score;
+  }
+  if (bestId < 0) return res;
+  res.node = bestId; res.score = best; res.rot = bestRot; res.second = second < 0 ? 0 : second;
+  bool unique = (second < 0) || (best - second >= FP_AMBIG_MARGIN);
+  // STRONG needs every one of: strong score, unique among topologically possible nodes,
+  // trusted heading, and no rotation between the two frames.
+  res.cls = (best >= FP_MATCH_THRESH && unique && hc && bestRot == 0) ? MATCH_STRONG : MATCH_POSSIBLE;
+  return res;
+}
+
+// ------------------------------------------------------------------ route history
+struct RouteStep { int8_t from, to; uint8_t q; };
+static RouteStep hist[ROUTE_HISTORY_LEN];
+static uint8_t histN = 0;
+
+void loopHistoryReset() { histN = 0; }
+void loopHistoryAdd(int8_t from, uint8_t q, int8_t to) {
+  if (histN == ROUTE_HISTORY_LEN) { for (uint8_t i = 1; i < histN; i++) hist[i - 1] = hist[i]; histN--; }
+  hist[histN].from = memFind(from); hist[histN].q = q; hist[histN].to = memFind(to); histN++;
+}
+bool loopHistoryRepeated() {
+  if (histN < 2 * ROUTE_REPEAT_LEN) return false;
+  uint8_t L = ROUTE_REPEAT_LEN, tail = histN - L;
+  for (int s = tail - 1; s >= 0; s--) {                                // earlier occurrence of the same block?
+    bool same = true;
+    for (uint8_t k = 0; k < L && same; k++) {
+      const RouteStep &a = hist[s + k], &b = hist[tail + k];
+      same = memFind(a.from) == memFind(b.from) && a.q == b.q && memFind(a.to) == memFind(b.to);
+    }
+    if (same) return true;
+  }
+  return false;
+}
+
+// =============================================================================
+//  section: maze_smart (code)
+// =============================================================================
+// =============================================================================
+//  maze_smart.cpp - VERSION 2 (SMART maze solver)
+//
+//  Idea: treat the maze as a graph. Straight corridors are edges; junctions, corners and dead ends are nodes.
+//  At every node the robot stops, takes a multi-sample ultrasonic fingerprint, stores the gyro heading,
+//  and asks "have I been here before?" (rotation-aware fingerprint match + graph consistency).
+//  It then explores UNEXPLORED exits first (right-hand preference) and, when a node is finished,
+//  backtracks along explored edges to the nearest node that still has an unexplored exit.
+//
+//  Honest limits: no wheel encoders => no distances, no metric coordinates. Corridors are assumed to meet
+//  at ~90 degrees (heading is snapped to multiples of 90). Location recognition is topological and can be
+//  wrong in perfectly periodic mazes; uncertain matches are kept as "possible" and only merged after
+//  CONFIRM_STEPS consecutive consistent nodes, or when loop recovery has to force a decision.
+// =============================================================================
+
+enum SmState : uint8_t { SM_INITIALISING, SM_FOLLOWING, SM_ARRIVED, SM_TURNING, SM_BACKTRACKING, SM_RECOVERY,
+                         SM_COMPLETE, SM_ERROR, SM_STOPPED };
+struct SideTrk { bool armed, active, confirmed; uint32_t startMs; };
+
+static SmState st = SM_INITIALISING;
+static SideTrk trk[2];                         // 0 = left, 1 = right
+static int8_t  curNode = -1, departNode = -1;
+static uint8_t departQ = 0, edgeCorners = 0;
+static float   departHeading = 0;
+static uint32_t edgeMoveMs = 0, lastTickMs = 0;
+static uint16_t noDiscovery = 0;
+static bool    backtracking = false, estopHandled = false;
+static uint8_t frontInvalidTicks = 0;
+static const char* outcome = "RUNNING";
+static SmartStats stats;
+static SmartHook hook = 0;
+static const bool PREFER_LEFT = (NAV_PREFER_LEFT != 0);
+
+void smartSetHook(SmartHook h) { hook = h; }
+const SmartStats& smartStats() { return stats; }
+bool smartFinished() { return st == SM_COMPLETE || st == SM_ERROR || st == SM_STOPPED; }
+const char* smartOutcome() { return outcome; }
+const char* smartStateName() {
+  switch (st) {
+    case SM_INITIALISING: return "INITIALISING"; case SM_FOLLOWING: return backtracking ? "BACKTRACKING" : "FOLLOWING";
+    case SM_ARRIVED: return "ARRIVED_AT_NODE"; case SM_TURNING: return "TURNING"; case SM_BACKTRACKING: return "BACKTRACKING";
+    case SM_RECOVERY: return "LOOP_RECOVERY"; case SM_COMPLETE: return "COMPLETE"; case SM_ERROR: return "ERROR"; default: return "STOPPED";
+  }
+}
+static void emit(uint8_t ev, int8_t a, int8_t b) { if (hook) hook(ev, a, b); }
+
+static void enterError(const char* msg) { motorStop(); outcome = msg; st = SM_ERROR; Serial.print(F("ERROR: ")); Serial.println(msg); }
+static void setState(SmState s) { if (emergencyStopLatched() && s != SM_STOPPED && s != SM_INITIALISING) return; st = s; }
+
+// ------------------------------------------------------------------ printing helpers
+static void printWs(uint8_t s) { Serial.print(s == WS_WALL ? F("BLOCKED") : (s == WS_OPEN ? F("OPEN") : F("UNKNOWN"))); }
+static void printFp(const Fingerprint& fp) {
+  static const char* nm[4] = { "FRONT", "LEFT", "RIGHT", "BACK" };
+  for (uint8_t d = 0; d < DIR_COUNT; d++) {
+    Serial.print(nm[d]); Serial.print(F(": ")); printWs(fp.st[d]);
+    if (fp.dist[d] != 255) { Serial.print(F(" (")); Serial.print((int)fp.dist[d]); Serial.print(F(" cm)")); }
+    if (d == DIR_BACK && (fp.flags & FPF_BACK_INFERRED)) Serial.print(F(" [inferred: where we came from]"));
+    Serial.println();
+  }
+  Serial.print(F("HEADING: ")); Serial.print(fp.headingDeci / 10.0f, 1); Serial.print(F(" deg  facing quadrant ")); Serial.println((int)fp.hq);
+}
+
+// ------------------------------------------------------------------ side-opening trackers (TIME based)
+static void disarmOpenSides() {
+  for (uint8_t i = 0; i < 2; i++) {
+    trk[i].active = trk[i].confirmed = false;
+    trk[i].armed = sensorsView().state[i == 0 ? DIR_LEFT : DIR_RIGHT] != WS_OPEN;   // the opening we stand in is not new
+  }
+}
+static void updateTrackers(const WallView& v, uint32_t now) {
+  for (uint8_t i = 0; i < 2; i++) {
+    WallState s = v.state[i == 0 ? DIR_LEFT : DIR_RIGHT]; SideTrk& t = trk[i];
+    if (s == WS_OPEN) {
+      if (!t.armed) continue;
+      if (!t.active) { t.active = true; t.startMs = now; }
+      if (now - t.startMs >= OPENING_MIN_TIME_MS) t.confirmed = true;
+    } else { t.active = t.confirmed = false; if (s == WS_WALL) t.armed = true; }
+  }
+}
+static void resumeFollowing() {            // after any stop/turn: refill the sensor window, then drive on
+  sensorsFlush(); sensorsFillWindow(); disarmOpenSides();
+  frontInvalidTicks = 0; lastTickMs = nowMs(); setState(SM_FOLLOWING);
+}
+
+// ------------------------------------------------------------------ fingerprint capture
+static Fingerprint buildFingerprint(const WallView& v) {
+  Fingerprint fp; memset(&fp, 0, sizeof(fp));
+  for (uint8_t d = 0; d < DIR_COUNT; d++) {
+    fp.st[d] = v.state[d];
+    fp.dist[d] = v.distValid[d] ? (uint8_t)(v.dist[d] > 254 ? 254 : v.dist[d]) : 255;
+  }
+  if (!SENSOR_CFG[DIR_BACK].installed) {                      // no rear sensor: the side we arrived from is open by construction
+    if (departNode >= 0) { fp.st[DIR_BACK] = WS_OPEN; fp.dist[DIR_BACK] = 255; fp.flags |= FPF_BACK_INFERRED; }
+    else fp.st[DIR_BACK] = WS_UNKNOWN;
+  }
+  fp.hq = headingQuadrant(); fp.prevQ = departNode >= 0 ? departQ : 255; fp.headingDeci = (int16_t)(headingDeg() * 10.0f);
+  if (!headingConfident()) fp.flags |= FPF_HEADING_UNSURE;
+  return fp;
+}
+
+// ------------------------------------------------------------------ turning
+static bool doTurn(int8_t sign, float deg) {
+  setState(SM_TURNING);
+  TurnRecord rec;
+  bool ok = headingTurn(sign, deg, rec);
+  if (!ok) { if (emergencyStopLatched()) setState(SM_STOPPED); else enterError("gyro turn failed (timeout / not reached)"); return false; }
+  headingSnap();
+  return true;
+}
+static bool turnToQuadrant(uint8_t from, uint8_t to) {
+  uint8_t delta = (to - from) & 3;
+  if (delta == 0) return true;
+  if (delta == 1) return doTurn(+1, 90);
+  if (delta == 3) return doTurn(-1, 90);
+  stats.uturns++; return doTurn(+1, 180);
+}
+
+// ------------------------------------------------------------------ exit selection
+static int8_t chooseExit(int8_t id, uint8_t hq) {
+  Node& n = memNode(id);
+  Dir order[3] = { PREFER_LEFT ? DIR_LEFT : DIR_RIGHT, PREFER_LEFT ? DIR_RIGHT : DIR_LEFT, DIR_FRONT };
+  int8_t hyp = n.hyp >= 0 ? memFind(n.hyp) : -1;
+  // While this node MIGHT be a repeat of node `hyp`, first take an exit that `hyp` already explored: following it
+  // either lands on the node the map predicts (hypothesis confirmed) or on something else (refuted) - cheap and decisive.
+  if (hyp >= 0)
+    for (uint8_t k = 0; k < 3; k++) {
+      uint8_t q = relToWorld(hq, order[k]);
+      if (n.ex[q].status == EX_UNEXPLORED && memNode(hyp).ex[q].status == EX_EXPLORED && memNode(hyp).ex[q].to >= 0) {
+        Serial.println(F("TESTING possible match: following an exit the earlier node already explored")); backtracking = false; return (int8_t)q;
+      }
+    }
+  for (uint8_t k = 0; k < 3; k++) {                           // otherwise: right-hand preference among unexplored exits
+    uint8_t q = relToWorld(hq, order[k]);
+    if (n.ex[q].status == EX_UNEXPLORED) { backtracking = false; return (int8_t)q; }
+  }
+  int8_t target = -1; int8_t q = memFirstHopToUnexplored(id, &target);
+  if (q >= 0) { backtracking = true; stats.backtracks++; Serial.print(F("BACKTRACK toward node ")); Serial.println((int)target); return q; }
+  return -1;
+}
+
+static void enterComplete() {
+  motorStop(); outcome = "EXPLORATION COMPLETE"; st = SM_COMPLETE;
+  Serial.println(F("EXPLORATION COMPLETE: no unexplored exits remain")); memDump();
+}
+
+// ------------------------------------------------------------------ loop recovery
+static void loopRecovery(const __FlashStringHelper* why) {
+  setState(SM_RECOVERY); motorStop(); stats.recoveries++;
+  Serial.print(F("LOOP RECOVERY: ")); Serial.println(why);
+  Serial.println(F("  1) stop  2) re-check stored fingerprints  3) check route history  4) force-resolve pending possible matches"));
+  for (uint8_t i = 0; i < memCount(); i++) {
+    Node& n = memNode(i);
+    if (n.alias >= 0 || n.hyp < 0) continue;
+    int8_t a = i, b = memFind(n.hyp);
+    if (memMergeMany(&a, &b, 1)) { stats.merges++; Serial.print(F("  forced merge node ")); Serial.print((int)a); Serial.print(F(" -> ")); Serial.println((int)b); emit(SEV_MERGED, a, b); }
+    else n.hyp = -1;                                               // contradiction: it really is a different place
+  }
+  noDiscovery = 0; loopHistoryReset();
+  if (departNode >= 0) departNode = memFind(departNode);
+  if (curNode >= 0) curNode = memFind(curNode);
+}
+
+// ------------------------------------------------------------------ the heart: identify node, update graph, choose exit
+static void processNode(const WallView& v) {
+  stats.arrivals++;
+  bool hc = headingConfident();
+  Fingerprint fp = buildFingerprint(v);
+  int8_t dep = departNode >= 0 ? memFind(departNode) : -1;
+  float netRot = dep >= 0 ? headingDeg() - departHeading : 0;
+  uint8_t hq = fp.hq, backQ = (hq + 2) & 3;
+  int8_t netQ = (int8_t)floorf(netRot / 90.0f + (netRot < 0 ? -0.5f : 0.5f));
+  bool dead = fp.st[DIR_FRONT] == WS_WALL && fp.st[DIR_LEFT] == WS_WALL && fp.st[DIR_RIGHT] == WS_WALL;
+  bool corner = fp.st[DIR_FRONT] == WS_WALL && ((fp.st[DIR_LEFT] == WS_OPEN) != (fp.st[DIR_RIGHT] == WS_OPEN));
+  // Corners are nodes too (degree 2). That lets the robot recognise the START cell and corners of a pure ring
+  // when it comes back to them, instead of treating a passage through them as part of an edge.
+  NodeType type = dep < 0 ? NT_START : (dead ? NT_DEAD_END : (corner ? NT_CORNER : NT_JUNCTION));
+  if (corner) stats.corners++;
+  int8_t id = -1; bool discovered = false, link = (dep >= 0);
+  int8_t hypFor = -1, chainY = -1; uint8_t chainLen = 0;
+
+  Serial.println(F("=== NODE ANALYSIS ===")); printFp(fp);
+  Serial.print(F("EDGE: corners=")); Serial.print((int)edgeCorners); Serial.print(F(" net rotation=")); Serial.print(netRot, 0);
+  Serial.print(F(" deg, moving time=")); Serial.print((unsigned long)edgeMoveMs); Serial.println(F(" ms (time only - not a distance)"));
+
+  if (dep < 0) {
+    id = memNewNode(fp, type); stats.newNodes++; discovered = true; Serial.println(F("MATCH: start node")); emit(SEV_START, id, -1);
+  } else {
+    ExitInfo de = memNode(dep).ex[departQ];
+    if (de.status == EX_EXPLORED && de.to >= 0) {                         // re-traversing a known edge: expected node is known
+      int8_t X = memFind(de.to); MatchResult r = fpCompare(memNode(X).fp, fp, hc);
+      if (r.score >= FP_POSSIBLE_THRESH) {
+        id = X; stats.knownEdgeArrivals++; Serial.print(F("MATCH: known edge to node ")); Serial.print((int)X); Serial.print(F(" score ")); Serial.println(r.score, 2);
+        if (de.corners != edgeCorners || de.netQ != netQ) { Serial.println(F("  note: edge signature (corners / net turn) differs from the stored edge")); stats.inconsistencies++; }
+        emit(SEV_NODE_KNOWN_EDGE, X, -1);
+      } else {
+        Serial.print(F("MAP INCONSISTENCY: expected node ")); Serial.print((int)X); Serial.print(F(" but fingerprint score is only ")); Serial.println(r.score, 2);
+        stats.inconsistencies++; link = false; id = memNewNode(fp, type); stats.newNodes++; discovered = true; emit(SEV_NODE_NEW, id, -1);
+      }
+    } else {
+      // (a) can a previous "possible match" hypothesis be tested against what the graph predicts for this edge?
+      int8_t pd = memNode(dep).hyp;
+      if (pd >= 0) {
+        int8_t X = memFind(pd); const ExitInfo& xe = memNode(X).ex[departQ];
+        if (xe.status == EX_EXPLORED && xe.to >= 0) {
+          int8_t Y = memFind(xe.to); MatchResult r = fpCompare(memNode(Y).fp, fp, hc);
+          const ExitInfo& yb = memNode(Y).ex[backQ];
+          bool sig = (xe.corners == edgeCorners && xe.netQ == netQ);     // the passage itself must look the same too
+          if (r.score >= FP_POSSIBLE_THRESH && sig && yb.status == EX_EXPLORED && memFind(yb.to) == X) { chainY = Y; chainLen = memNode(dep).chain + 1; }
+          else { Serial.println(F("HYPOTHESIS REFUTED: next node does not match what the earlier match predicts")); memNode(dep).hyp = -1; }
+        } else if (xe.status == EX_BLOCKED) { Serial.println(F("HYPOTHESIS REFUTED: predicted exit is blocked")); memNode(dep).hyp = -1; }
+      }
+      // (b) compare with all stored nodes
+      IdentifyResult ir = identifyNode(fp, dep, hc, netRot);
+      Serial.print(F("MATCH: candidates=")); Serial.print((int)ir.candidates);
+      if (ir.node >= 0) { Serial.print(F(" best=node ")); Serial.print((int)ir.node); Serial.print(F(" score ")); Serial.print(ir.score, 2);
+        Serial.print(F(" runner-up ")); Serial.print(ir.second, 2); Serial.print(F(" rot ")); Serial.print((int)ir.rot); }
+      Serial.println();
+      if (ir.cls == MATCH_STRONG && CONFIRM_ON_SINGLE_STRONG_MATCH) {
+        id = ir.node; stats.loopClosures++; Serial.print(F("LOOP CLOSURE: confirmed - this is node ")); Serial.println((int)id); emit(SEV_LOOP_CLOSURE, id, -1);
+      } else {
+        id = memNewNode(fp, type); stats.newNodes++; discovered = true;
+        if (id >= 0) emit(SEV_NODE_NEW, id, -1);
+        if (id >= 0 && chainY >= 0) { hypFor = chainY; }
+        else if (id >= 0 && ir.cls != MATCH_NONE) { hypFor = ir.node; chainLen = 1; stats.possibleMatches++; emit(SEV_POSSIBLE_MATCH, id, ir.node);
+          Serial.print(F("POSSIBLE MATCH with node ")); Serial.print((int)ir.node); Serial.println(F(" - NOT merged; treated as a separate node until confirmed")); }
+      }
+    }
+  }
+  if (id < 0) { loopRecovery(F("node memory full")); id = memNewNode(fp, type); if (id < 0) { enterError("maze memory full (MAX_NODES)"); return; } }
+
+  // ---- update the graph
+  Node& N = memNode(id);
+  if (discovered && id >= 0) { N.hyp = hypFor; N.hypPrev = hypFor >= 0 ? dep : -1; N.chain = chainLen; }
+  else if (!memReconcile(id, fp)) { Serial.println(F("note: new reading contradicts a stored exit")); stats.inconsistencies++; }
+  if (link) {
+    memNode(dep).ex[departQ].status = EX_EXPLORED; memNode(dep).ex[departQ].to = id; memNode(dep).ex[departQ].corners = edgeCorners; memNode(dep).ex[departQ].netQ = netQ;
+    if (!(id == dep && backQ == departQ)) { N.ex[backQ].status = EX_EXPLORED; N.ex[backQ].to = dep; N.ex[backQ].corners = edgeCorners; N.ex[backQ].netQ = -netQ; }
+    loopHistoryAdd(dep, departQ, id);
+  }
+  N.visits++;
+  // ---- confirm a hypothesis chain (several consecutive consistent nodes) -> merge atomically
+  if (discovered && N.hyp >= 0 && N.chain >= CONFIRM_STEPS) {
+    int8_t from[8], to[8]; uint8_t n = 0; int8_t cur = id;
+    while (cur >= 0 && memNode(cur).hyp >= 0 && n < 8) { from[n] = cur; to[n] = memNode(cur).hyp; n++; cur = memNode(cur).hypPrev; }
+    if (memMergeMany(from, to, n)) {
+      for (uint8_t i = 0; i < n; i++) { stats.merges++; emit(SEV_MERGED, from[i], memFind(to[i])); }
+      Serial.print(F("HYPOTHESIS CONFIRMED over ")); Serial.print((int)n); Serial.println(F(" consecutive nodes: merged"));
+      id = memFind(id); stats.loopClosures++;
+    } else { Serial.println(F("HYPOTHESIS REJECTED: merge would contradict the map")); memNode(id).hyp = -1; }
+  }
+  id = memFind(id); curNode = id;
+
+  // ---- progress / loop watch
+  if (discovered) noDiscovery = 0; else noDiscovery++;
+  if (loopHistoryRepeated()) { stats.loopsSuspected++; Serial.println(F("ROUTE HISTORY: same sequence of intersections seen again")); }
+  if (noDiscovery > NO_DISCOVERY_LIMIT || memNode(id).visits > VISIT_LIMIT) { loopRecovery(F("repeatedly returning without finding anything new")); id = memFind(id); curNode = id; }
+
+  // ---- choose where to go
+  int8_t q = chooseExit(id, hq);
+  if (q < 0) { enterComplete(); return; }
+  Serial.print(F("DECISION: leave through world quadrant ")); Serial.print((int)q);
+  uint8_t delta = ((uint8_t)q - hq) & 3;
+  Serial.println(delta == 0 ? F(" (straight on)") : delta == 1 ? F(" (turn right)") : delta == 3 ? F(" (turn left)") : F(" (turn around)"));
+  Node& M = memNode(id);
+  if (M.ex[q].status == EX_UNEXPLORED) { M.ex[q].status = EX_EXPLORED; M.ex[q].to = TO_PENDING; }
+  departNode = id; departQ = (uint8_t)q; edgeCorners = 0; edgeMoveMs = 0;
+  if (!turnToQuadrant(hq, (uint8_t)q)) return;
+  departHeading = headingDeg();
+  resumeFollowing();
+}
+
+// ------------------------------------------------------------------ arrival (stop, measure, classify)
+static void arrive() {
+  setState(SM_ARRIVED); motorStop(); delayMs(MOTOR_SETTLE_MS);
+  headingZeroRateUpdate();                                    // stationary: refine gyro bias
+  sensorsFillWindow();                                        // several fresh readings -> stable fingerprint
+  if (emergencyStopLatched()) { setState(SM_STOPPED); return; }
+  headingSnap();
+  // The stopped robot is not moving through a hysteresis band, so decide side walls with a plain midpoint rule.
+  // (The held "open/wall" state can be stale: e.g. 13 cm from a wall while the previous state was OPEN.)
+  WallView v = sensorsView();
+  for (uint8_t d = DIR_LEFT; d <= DIR_RIGHT; d++)
+    if (v.distValid[d]) v.state[d] = v.dist[d] <= 0.5f * (SENSOR_CFG[d].wallCm + SENSOR_CFG[d].openCm) ? WS_WALL : WS_OPEN;
+  WallState F_ = v.state[DIR_FRONT], L_ = v.state[DIR_LEFT], R_ = v.state[DIR_RIGHT];
+  if (F_ == WS_UNKNOWN || L_ == WS_UNKNOWN || R_ == WS_UNKNOWN) { enterError("ultrasonic sensors unusable at a decision point"); return; }
+  bool lOpen = L_ == WS_OPEN, rOpen = R_ == WS_OPEN;
+  uint8_t hq = headingQuadrant();
+  if (departNode >= 0 && F_ == WS_OPEN && !lOpen && !rOpen) { resumeFollowing(); return; }   // opening vanished again
+  (void)hq;
+  processNode(v);
+}
+
+// ------------------------------------------------------------------ driving between nodes
+static void followTick() {
+  sensorsReadAll();
+  if (emergencyStopLatched()) { setState(SM_STOPPED); return; }
+  uint32_t now = nowMs(); edgeMoveMs += now - lastTickMs; lastTickMs = now;
+  const WallView& v = sensorsView();
+  updateTrackers(v, now);
+  if (v.state[DIR_FRONT] == WS_UNKNOWN) {                      // never drive blind
+    motorStop();
+    if (++frontInvalidTicks > 12) enterError("front sensor invalid");
+    delayMs(SENSOR_INTERVAL_MS); return;
+  }
+  frontInvalidTicks = 0;
+  if (v.state[DIR_FRONT] == WS_WALL) { arrive(); return; }
+  bool conf = trk[0].confirmed || trk[1].confirmed;
+  bool pend = (trk[0].active && !trk[0].confirmed) || (trk[1].active && !trk[1].confirmed);
+  if (conf && !pend) { Serial.println(F("OPENING DETECTED: stopping to fingerprint this intersection")); arrive(); return; }
+  float base = (v.distValid[DIR_FRONT] && v.dist[DIR_FRONT] < FRONT_SLOW_CM) ? SLOW_SPEED_PCT : BASE_SPEED_PCT;
+  float c = wallCenteringCorrectionPct(v);
+  setMotorSpeeds(base + c, base - c);
+  delayMs(SENSOR_INTERVAL_MS);
+}
+
+// ------------------------------------------------------------------ public API
+void smartInit() { st = SM_INITIALISING; outcome = "RUNNING"; }
+void smartHalt() { motorStop(); platformSetTickHook(0); if (st != SM_ERROR && st != SM_COMPLETE) { st = SM_STOPPED; outcome = "STOPPED"; } }
+
+static void initialise() {
+  const char* why = "";
+  Serial.println(F("=== V2 SMART maze solver (MPU + fingerprints + maze graph) ==="));
+  motorsInit(); sensorsInit(); motorStop();
+  if (!sensorsConfigOk(&why)) { enterError("bad sensor configuration"); return; }
+  if (!imuInit()) { enterError("MPU not found / not responding"); return; }
+  Serial.println(F("Calibrating gyro - keep the robot still..."));
+  platformSetTickHook(0);
+  if (!headingCalibrate()) { enterError("gyro calibration failed (robot moving or MPU noisy)"); return; }
+  platformSetTickHook(headingUpdate);                         // from now on the heading is integrated continuously
+  memset(&stats, 0, sizeof(stats)); memReset(); loopHistoryReset();
+  curNode = departNode = -1; noDiscovery = 0; backtracking = false; outcome = "RUNNING";
+  arrive();                                                    // the start position is the first node
+}
+
+void smartStep() {
+  platformPoll();
+  if (emergencyStopLatched()) {
+    if (!estopHandled) { estopHandled = true; motorStop(); Serial.println(F("EMERGENCY STOP")); outcome = "EMERGENCY STOP"; st = SM_STOPPED; }
+    if (platformResetRequested()) { emergencyStopClear(); estopHandled = false; st = SM_INITIALISING; }
+    return;
+  }
+  if (platformResetRequested() && (st == SM_STOPPED || st == SM_ERROR || st == SM_COMPLETE)) st = SM_INITIALISING;
+  switch (st) {
+    case SM_INITIALISING: initialise(); break;
+    case SM_FOLLOWING:    followTick(); break;
+    default: motorStop(); break;                               // COMPLETE / ERROR / STOPPED
+  }
+}
+
+// =============================================================================
+//  setup / loop
+// =============================================================================
+void setup() {
+  platformInit();
+#if SIMULATION_MODE
+  simInit(0);
+  Serial.println(F("*** SIMULATION MODE - virtual maze, no hardware is driven ***"));
+#endif
+  smartInit();
+}
+
+void loop() {
+  smartStep();
+}

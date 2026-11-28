@@ -1,0 +1,953 @@
+// =============================================================================
+//  VERSION 1 - ORIGINAL maze solver (greedy reactive, ultrasonic only, timed turns)
+//  GENERATED FILE (host_test/make_single.py) - one self-contained sketch, no other files needed.
+//  Edit pins/thresholds in the "sensor_config" section below. Dummy pins: replace before use.
+//  Serial Monitor (115200): x = emergency stop, r = restart after stop/error.
+//  Does NOT contain the other version, so only this algorithm can drive the motors.
+// =============================================================================
+
+// =============================================================================
+//  section: sensor_config (declarations)
+// =============================================================================
+// =============================================================================
+//  sensor_config.h  -  SHARED hardware + sensor configuration
+//  Used by BOTH navigation algorithms (maze_original = V1, maze_smart = V2).
+//
+//  *** EVERY PIN BELOW IS A DUMMY PLACEHOLDER. Replace with the real wiring. ***
+//  Nothing else in the project contains a pin number.
+// =============================================================================
+#include <Arduino.h>
+#include <stdint.h>
+
+// ----------------------------- BUILD SWITCHES --------------------------------
+#ifndef SIMULATION_MODE
+#define SIMULATION_MODE 1      // 1 = virtual maze + virtual sensors, no hardware touched
+#endif
+#ifndef REAR_SENSOR_INSTALLED
+#define REAR_SENSOR_INSTALLED 0
+#endif
+#ifndef NAV_PREFER_LEFT
+#define NAV_PREFER_LEFT 0      // 0 = right-hand preference (default), 1 = left-hand
+#endif
+#ifndef SERIAL_BAUD
+#define SERIAL_BAUD 115200
+#endif
+
+// ----------------------------- BASIC TYPES -----------------------------------
+enum Dir : uint8_t { DIR_FRONT = 0, DIR_LEFT = 1, DIR_RIGHT = 2, DIR_BACK = 3, DIR_COUNT = 4 };
+enum WallState : uint8_t { WS_UNKNOWN = 0, WS_WALL = 1, WS_OPEN = 2 };
+
+// ----------------------------- DUMMY PINS ------------------------------------
+// Motor driver (TEMPORARY ASSUMPTION: generic dual H-bridge, 2 direction pins + 1 PWM pin per motor)
+static const uint8_t PIN_LEFT_MOTOR_DIR_A  = 4;   // DUMMY
+static const uint8_t PIN_LEFT_MOTOR_DIR_B  = 5;   // DUMMY
+static const uint8_t PIN_LEFT_MOTOR_PWM    = 3;   // DUMMY (must be a PWM-capable pin)
+static const uint8_t PIN_RIGHT_MOTOR_DIR_A = 7;   // DUMMY
+static const uint8_t PIN_RIGHT_MOTOR_DIR_B = 8;   // DUMMY
+static const uint8_t PIN_RIGHT_MOTOR_PWM   = 6;   // DUMMY (must be a PWM-capable pin)
+
+// Distance sensors (TEMPORARY ASSUMPTION: 2-wire trigger/echo ultrasonic modules)
+static const uint8_t PIN_FRONT_TRIG = 22;  // DUMMY
+static const uint8_t PIN_FRONT_ECHO = 23;  // DUMMY
+static const uint8_t PIN_LEFT_TRIG  = 24;  // DUMMY
+static const uint8_t PIN_LEFT_ECHO  = 25;  // DUMMY
+static const uint8_t PIN_RIGHT_TRIG = 26;  // DUMMY
+static const uint8_t PIN_RIGHT_ECHO = 27;  // DUMMY
+static const uint8_t PIN_REAR_TRIG  = 28;  // DUMMY (only used if REAR_SENSOR_INSTALLED)
+static const uint8_t PIN_REAR_ECHO  = 29;  // DUMMY
+
+// Manual emergency-stop push button (active LOW, internal pull-up)
+static const uint8_t PIN_ESTOP_BUTTON = 2; // DUMMY
+
+// MPU / IMU (used by V2 only). TEMPORARY ASSUMPTION: MPU-6050-compatible, I2C, address 0x68.
+// I2C pins are the board's default Wire pins - not set here.
+static const uint8_t IMU_I2C_ADDRESS   = 0x68;  // DUMMY / assumption
+static const int8_t  IMU_YAW_AXIS_SIGN = +1;    // +1 or -1: make "turning right (clockwise)" read positive
+// (assumes the chip is mounted flat so its Z axis is vertical; change imu_mpu.cpp if not)
+
+// ----------------------------- SENSOR TABLE ----------------------------------
+struct SensorCfg {
+  uint8_t trigPin, echoPin;
+  bool    installed;
+  float   wallCm;   // front/rear: "blocked" when <= wallCm.  sides: "wall" when <= wallCm
+  float   openCm;   // sides only: "open" when >= openCm. Between wallCm and openCm = hysteresis band
+  float   hystCm;   // front/rear only: blocked -> clear needs > wallCm + hystCm
+};
+// EXAMPLE VALUES - tune after real hardware is known.
+static const SensorCfg SENSOR_CFG[DIR_COUNT] = {
+  { PIN_FRONT_TRIG, PIN_FRONT_ECHO, true,  15.0f,  0.0f, 3.0f },   // FRONT
+  { PIN_LEFT_TRIG,  PIN_LEFT_ECHO,  true,  12.0f, 22.0f, 0.0f },   // LEFT
+  { PIN_RIGHT_TRIG, PIN_RIGHT_ECHO, true,  12.0f, 22.0f, 0.0f },   // RIGHT
+  { PIN_REAR_TRIG,  PIN_REAR_ECHO,  (REAR_SENSOR_INSTALLED != 0), 15.0f, 0.0f, 3.0f }, // BACK
+};
+
+static const float FRONT_SLOW_CM          = 30.0f;  // start slowing down at this front distance
+
+// Sensor filtering / validation
+static const float   SENSOR_MIN_VALID_CM  = 2.0f;
+static const float   SENSOR_MAX_VALID_CM  = 200.0f;
+static const bool    ECHO_TIMEOUT_MEANS_OPEN = true; // no echo => treat as "very far" (200 cm)
+static const uint32_t ULTRASONIC_TIMEOUT_US = 12000;  // ~2 m round trip
+#define SAMPLE_WINDOW 5                               // median window per sensor
+static const uint8_t MIN_VALID_SAMPLES    = 3;        // need >= this many valid samples in window
+static const uint16_t SENSOR_INTERVAL_MS  = 30;       // pause between full sensor sweeps
+static const uint16_t INTER_SENSOR_DELAY_MS = 5;      // pause between sensors (ultrasonic crosstalk)
+static const uint16_t MOTOR_SETTLE_MS     = 150;      // wait after stopping before measuring/turning
+
+// Motor / speed settings
+static const float   BASE_SPEED_PCT       = 50.0f;
+static const float   SLOW_SPEED_PCT       = 30.0f;
+static const float   TURN_SPEED_PCT       = 45.0f;
+static const int     PWM_MAX              = 255;
+static const int     MOTOR_MIN_PWM        = 0;      // PWM needed to overcome stiction (calibrate)
+static const bool    LEFT_MOTOR_REVERSED  = false;  // flip if the wheel runs backwards
+static const bool    RIGHT_MOTOR_REVERSED = false;
+static const float   LEFT_MOTOR_TRIM_PCT  = 0.0f;   // +/- percent to even out the two motors
+static const float   RIGHT_MOTOR_TRIM_PCT = 0.0f;
+
+// Calibration placeholders (MEASURE ON THE REAL ROBOT)
+static const float   FULL_SPEED_CM_PER_S  = 40.0f;  // robot speed at 100% (open-loop estimate!)
+static const uint16_t TURN_90_MS          = 450;    // V1 open-loop 90-degree pivot time at TURN_SPEED_PCT
+
+// Wall centering (shared by both algorithms)
+static const float   CENTER_TARGET_CM     = 10.0f;  // distance to keep from a single wall
+static const float   CENTER_KP_PCT_PER_CM = 3.0f;
+static const float   CENTER_MAX_PCT       = 15.0f;
+static const float   CENTER_DEADBAND_CM   = 1.0f;
+
+// Simulation geometry (only used in SIMULATION_MODE)
+static const float   SIM_CELL_CM          = 20.0f;
+
+// =============================================================================
+//  section: platform (declarations)
+// =============================================================================
+// platform.h - time, delays, serial commands. In SIMULATION_MODE time is virtual and delayMs()
+// advances the simulated world.  All blocking waits in the project go through delayMs().
+
+void     platformInit();
+uint32_t nowMs();
+uint32_t nowUs();
+void     delayMs(uint32_t ms);                 // polls e-stop / serial / tick hook every step
+void     platformPoll();                       // also callable on its own
+void     platformSetTickHook(void (*fn)());    // called every poll step (V2 integrates the gyro here)
+bool     platformResetRequested();             // serial 'r'  (cleared when read)
+uint32_t platformRand();                       // small deterministic PRNG
+void     platformSeed(uint32_t s);
+
+// =============================================================================
+//  section: motor_control (declarations)
+// =============================================================================
+// motor_control.h - motor driver layer + emergency stop (shared by V1 and V2)
+
+void  motorsInit();
+void  setMotorSpeeds(float leftPct, float rightPct);  // -100..100 each (trim + reversal applied inside)
+void  motorForward(float pct);
+void  motorPivot(int8_t sign, float pct);             // sign +1 = clockwise (right), -1 = counter-clockwise
+void  motorStop();                                    // normal stop (coast)
+void  emergencyStop();                                // immediate stop + latch
+bool  emergencyStopLatched();
+void  emergencyStopClear();                           // only call from a deliberate reset
+float motorCmdLeft();                                 // last commanded values (before trim)
+float motorCmdRight();
+
+// =============================================================================
+//  section: sensor_manager (declarations)
+// =============================================================================
+// sensor_manager.h - ultrasonic reading, validation, median filtering, wall/open classification.
+// Shared by V1 and V2 (neither algorithm owns a driver).
+
+struct WallView {
+  WallState state[DIR_COUNT];   // WS_WALL (blocked) / WS_OPEN (clear/opening) / WS_UNKNOWN
+  float     dist[DIR_COUNT];    // filtered cm (valid only if distValid)
+  bool      distValid[DIR_COUNT];
+};
+
+void sensorsInit();
+void sensorsFlush();                  // forget old samples/states (call after turning)
+void sensorsReadAll();                // take ONE new sample from each installed sensor, then classify
+void sensorsFillWindow();             // SAMPLE_WINDOW fresh sweeps (robot should be stopped)
+const WallView& sensorsView();
+bool sensorsConfigOk(const char** why);   // sanity check of thresholds
+float wallCenteringCorrectionPct(const WallView& v);  // + = steer right, - = steer left
+
+// =============================================================================
+//  section: sim_world (declarations)
+// =============================================================================
+// sim_world.h - virtual maze, robot kinematics, ultrasonic sensors and gyro for SIMULATION_MODE.
+// Nothing here is used when SIMULATION_MODE == 0 (the calls are compiled but never made).
+
+struct SimParams {
+  float noiseCm       = 0.6f;    // +/- uniform noise on every ultrasonic reading
+  float dropoutProb   = 0.02f;   // probability a reading is invalid
+  float spikeProb     = 0.01f;   // probability of a wild reading
+  float turnRateErrPct= 0.0f;    // pivot turns faster(+)/slower(-) than calibrated (hurts open-loop V1 turns)
+  float gyroBiasDps   = 0.8f;    // constant gyro bias
+  float gyroNoiseDps  = 0.3f;    // gyro white noise (uniform +/-)
+  float gyroBiasWalk  = 0.001f;  // bias random walk, dps per sqrt(second)
+  float steerGain     = 1.0f;    // lateral cm moved per cm travelled per 100% wheel-speed difference
+  float robotRadiusCm = 3.0f;    // collision radius
+};
+
+SimParams& simParams();
+void     simInit(uint8_t mazeIndex, uint32_t seed = 12345);
+uint8_t  simMazeCount();
+const char* simMazeName(uint8_t i);
+bool     simMazeHasGoal(uint8_t i);
+void     simAdvance(uint32_t dtMs);          // integrate robot with the currently commanded motor speeds
+uint32_t simNowMs();
+float    simReadDistance(Dir d);             // cm, -1 = invalid reading
+bool     simReadGyroZ(float& dps);           // clockwise-positive deg/s
+bool     simGoalReached();
+uint16_t simCollisions();
+float    simTravelCm();
+void     simTruthCell(int& cx, int& cy);     // TEST ONLY: ground-truth cell of the robot
+void     simMazeInfo(int& w, int& h);
+void     simPose(float& px, float& py, float& pyaw);   // TEST ONLY
+bool     simCellOpen(int cx, int cy);
+
+// =============================================================================
+//  section: maze_original (declarations)
+// =============================================================================
+// maze_original.h - VERSION 1 (ORIGINAL) navigation. Frozen: do not change its rules.
+// Greedy reactive algorithm: turn into any valid side opening (right preferred), dead end => 180.
+// Uses only ultrasonic sensors + open-loop timed turns. No memory of the maze.
+
+void        origInit();
+void        origStep();           // call repeatedly from loop()
+void        origHalt();           // stop motors, go to STOPPED (used by the selector when switching)
+bool        origFinished();       // true in STOPPED / ERROR
+const char* origStateName();
+const char* origOutcome();        // "RUNNING", "STOPPED", or the error text
+
+// =============================================================================
+//  section: motor_control (code)
+// =============================================================================
+static float cmdL = 0, cmdR = 0;
+static bool  estopLatched = false;
+
+static float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+#if !SIMULATION_MODE
+// The ONLY place that touches motor pins. TEMPORARY driver assumption: DIR_A/DIR_B + PWM per motor.
+static void writeMotorRaw(uint8_t a, uint8_t b, uint8_t pwmPin, float pct, bool reversed) {
+  if (reversed) pct = -pct;
+  if (pct > 0.5f)       { digitalWrite(a, HIGH); digitalWrite(b, LOW); }
+  else if (pct < -0.5f) { digitalWrite(a, LOW);  digitalWrite(b, HIGH); }
+  else                  { digitalWrite(a, LOW);  digitalWrite(b, LOW); analogWrite(pwmPin, 0); return; }
+  float mag = fabsf(pct) / 100.0f;
+  int pwm = MOTOR_MIN_PWM + (int)((PWM_MAX - MOTOR_MIN_PWM) * mag);
+  analogWrite(pwmPin, pwm > PWM_MAX ? PWM_MAX : pwm);
+}
+#endif
+
+void motorsInit() {
+#if !SIMULATION_MODE
+  uint8_t pins[] = { PIN_LEFT_MOTOR_DIR_A, PIN_LEFT_MOTOR_DIR_B, PIN_LEFT_MOTOR_PWM,
+                     PIN_RIGHT_MOTOR_DIR_A, PIN_RIGHT_MOTOR_DIR_B, PIN_RIGHT_MOTOR_PWM };
+  for (uint8_t i = 0; i < 6; i++) { pinMode(pins[i], OUTPUT); digitalWrite(pins[i], LOW); }
+  pinMode(PIN_ESTOP_BUTTON, INPUT_PULLUP);
+#endif
+  cmdL = cmdR = 0;
+}
+
+void setMotorSpeeds(float l, float r) {
+  if (estopLatched) l = r = 0;
+  l = clampf(l, -100, 100); r = clampf(r, -100, 100);
+  cmdL = l; cmdR = r;
+#if !SIMULATION_MODE
+  float tl = (l == 0) ? 0 : clampf(l + LEFT_MOTOR_TRIM_PCT * (l > 0 ? 1 : -1), -100, 100);
+  float tr = (r == 0) ? 0 : clampf(r + RIGHT_MOTOR_TRIM_PCT * (r > 0 ? 1 : -1), -100, 100);
+  writeMotorRaw(PIN_LEFT_MOTOR_DIR_A, PIN_LEFT_MOTOR_DIR_B, PIN_LEFT_MOTOR_PWM, tl, LEFT_MOTOR_REVERSED);
+  writeMotorRaw(PIN_RIGHT_MOTOR_DIR_A, PIN_RIGHT_MOTOR_DIR_B, PIN_RIGHT_MOTOR_PWM, tr, RIGHT_MOTOR_REVERSED);
+#endif
+}
+
+void motorForward(float pct) { setMotorSpeeds(pct, pct); }
+void motorPivot(int8_t sign, float pct) { setMotorSpeeds(sign * pct, -sign * pct); }
+void motorStop() { setMotorSpeeds(0, 0); }
+
+void emergencyStop() { estopLatched = true; setMotorSpeeds(0, 0); }
+bool emergencyStopLatched() { return estopLatched; }
+void emergencyStopClear() { estopLatched = false; }
+float motorCmdLeft() { return cmdL; }
+float motorCmdRight() { return cmdR; }
+
+// =============================================================================
+//  section: platform (code)
+// =============================================================================
+static void (*tickHook)() = 0;
+static bool    resetReq = false;
+static uint32_t rngState = 2463534242u;
+static const uint8_t POLL_STEP_MS = 2;
+
+void platformSeed(uint32_t s) { rngState = s ? s : 2463534242u; }
+uint32_t platformRand() { rngState ^= rngState << 13; rngState ^= rngState >> 17; rngState ^= rngState << 5; return rngState; }
+
+void platformInit() {
+  Serial.begin(SERIAL_BAUD);
+}
+void platformSetTickHook(void (*fn)()) { tickHook = fn; }
+bool platformResetRequested() { bool r = resetReq; resetReq = false; return r; }
+
+uint32_t nowMs() {
+#if SIMULATION_MODE
+  return simNowMs();
+#else
+  return millis();
+#endif
+}
+uint32_t nowUs() {
+#if SIMULATION_MODE
+  return simNowMs() * 1000UL;
+#else
+  return micros();
+#endif
+}
+
+void platformPoll() {
+#if !SIMULATION_MODE
+  if (digitalRead(PIN_ESTOP_BUTTON) == LOW) emergencyStop();
+#endif
+  while (Serial.available() > 0) {
+    int c = Serial.read();
+    if (c == 'x' || c == 'X') emergencyStop();
+    else if (c == 'r' || c == 'R') resetReq = true;
+  }
+  if (tickHook) tickHook();
+}
+
+void delayMs(uint32_t ms) {
+  uint32_t end = nowMs() + ms;
+  while (nowMs() < end) {
+    uint32_t left = end - nowMs();
+    uint32_t step = left < POLL_STEP_MS ? left : POLL_STEP_MS;
+#if SIMULATION_MODE
+    simAdvance(step);
+#else
+    delay(step);
+#endif
+    platformPoll();
+    if (emergencyStopLatched()) return;     // callers re-check the latch
+  }
+}
+
+// =============================================================================
+//  section: sensor_manager (code)
+// =============================================================================
+struct Channel {
+  float s[SAMPLE_WINDOW];     // raw samples, -1 = invalid
+  uint8_t head, filled;
+  float dist; bool valid;
+  WallState state;
+};
+static Channel ch[DIR_COUNT];
+static WallView view;
+
+// ---------------------------------------------------------------- raw reading
+static float readRawCm(Dir d) {
+#if SIMULATION_MODE
+  return simReadDistance(d);
+#else
+  // TEMPORARY ASSUMPTION: HC-SR04 style trigger/echo module, speed of sound 343 m/s.
+  const SensorCfg& c = SENSOR_CFG[d];
+  digitalWrite(c.trigPin, LOW);  delayMicroseconds(3);
+  digitalWrite(c.trigPin, HIGH); delayMicroseconds(10);
+  digitalWrite(c.trigPin, LOW);
+  unsigned long us = pulseIn(c.echoPin, HIGH, ULTRASONIC_TIMEOUT_US);
+  if (us == 0) return ECHO_TIMEOUT_MEANS_OPEN ? SENSOR_MAX_VALID_CM : -1.0f;
+  return (float)us * 0.01715f;               // us * 0.0343 / 2
+#endif
+}
+
+void sensorsInit() {
+#if !SIMULATION_MODE
+  for (uint8_t d = 0; d < DIR_COUNT; d++) {
+    if (!SENSOR_CFG[d].installed) continue;
+    pinMode(SENSOR_CFG[d].trigPin, OUTPUT);
+    pinMode(SENSOR_CFG[d].echoPin, INPUT);
+  }
+#endif
+  sensorsFlush();
+}
+
+void sensorsFlush() {
+  for (uint8_t d = 0; d < DIR_COUNT; d++) {
+    ch[d].head = ch[d].filled = 0; ch[d].dist = 0; ch[d].valid = false; ch[d].state = WS_UNKNOWN;
+    for (uint8_t i = 0; i < SAMPLE_WINDOW; i++) ch[d].s[i] = -1;
+    view.state[d] = WS_UNKNOWN; view.dist[d] = 0; view.distValid[d] = false;
+  }
+}
+
+static void pushSample(Channel& c, float v) {
+  if (!(v >= SENSOR_MIN_VALID_CM && v <= SENSOR_MAX_VALID_CM)) v = -1.0f;   // validation (also rejects NaN)
+  c.s[c.head] = v; c.head = (c.head + 1) % SAMPLE_WINDOW; if (c.filled < SAMPLE_WINDOW) c.filled++;
+  float tmp[SAMPLE_WINDOW]; uint8_t n = 0;
+  for (uint8_t i = 0; i < SAMPLE_WINDOW; i++) if (c.s[i] > 0) tmp[n++] = c.s[i];
+  if (n < MIN_VALID_SAMPLES) { c.valid = false; return; }
+  for (uint8_t i = 1; i < n; i++) { float k = tmp[i]; int j = i - 1; while (j >= 0 && tmp[j] > k) { tmp[j + 1] = tmp[j]; j--; } tmp[j + 1] = k; }
+  c.dist = (n & 1) ? tmp[n / 2] : 0.5f * (tmp[n / 2 - 1] + tmp[n / 2]);   // median rejects spikes
+  c.valid = true;
+}
+
+static void classify(uint8_t d) {
+  Channel& c = ch[d]; const SensorCfg& cfg = SENSOR_CFG[d];
+  if (!cfg.installed || !c.valid) { c.state = WS_UNKNOWN; return; }
+  float x = c.dist;
+  if (d == DIR_LEFT || d == DIR_RIGHT) {
+    // wall <= wallCm, open >= openCm, in between: HOLD previous state (hysteresis band)
+    if (x <= cfg.wallCm) c.state = WS_WALL;
+    else if (x >= cfg.openCm) c.state = WS_OPEN;
+    else if (c.state == WS_UNKNOWN) c.state = WS_WALL;       // conservative start
+  } else {
+    // front/rear: blocked <= wallCm ; clear only above wallCm + hysteresis
+    if (x <= cfg.wallCm) c.state = WS_WALL;
+    else if (x > cfg.wallCm + cfg.hystCm) c.state = WS_OPEN;
+    else if (c.state == WS_UNKNOWN) c.state = WS_WALL;
+  }
+}
+
+static void publish() {
+  for (uint8_t d = 0; d < DIR_COUNT; d++) {
+    view.state[d] = ch[d].state; view.dist[d] = ch[d].dist; view.distValid[d] = ch[d].valid;
+  }
+}
+
+void sensorsReadAll() {
+  for (uint8_t d = 0; d < DIR_COUNT; d++) {
+    if (!SENSOR_CFG[d].installed) continue;
+    pushSample(ch[d], readRawCm((Dir)d));
+    delayMs(INTER_SENSOR_DELAY_MS);
+  }
+  for (uint8_t d = 0; d < DIR_COUNT; d++) classify(d);
+  publish();
+}
+
+void sensorsFillWindow() {
+  for (uint8_t i = 0; i < SAMPLE_WINDOW; i++) { sensorsReadAll(); delayMs(SENSOR_INTERVAL_MS); }
+}
+
+const WallView& sensorsView() { return view; }
+
+bool sensorsConfigOk(const char** why) {
+  for (uint8_t d = DIR_LEFT; d <= DIR_RIGHT; d++)
+    if (SENSOR_CFG[d].openCm < SENSOR_CFG[d].wallCm + 3.0f) { *why = "side openCm must exceed wallCm by >= 3 cm (hysteresis band)"; return false; }
+  if (MIN_VALID_SAMPLES > SAMPLE_WINDOW) { *why = "MIN_VALID_SAMPLES > SAMPLE_WINDOW"; return false; }
+  if (SAMPLE_WINDOW > 9) { *why = "SAMPLE_WINDOW too large"; return false; }
+  return true;
+}
+
+float wallCenteringCorrectionPct(const WallView& v) {
+  bool lw = v.state[DIR_LEFT] == WS_WALL && v.distValid[DIR_LEFT];
+  bool rw = v.state[DIR_RIGHT] == WS_WALL && v.distValid[DIR_RIGHT];
+  float err;
+  if (lw && rw)  err = 0.5f * (v.dist[DIR_RIGHT] - v.dist[DIR_LEFT]);   // + : closer to left wall
+  else if (lw)   err = CENTER_TARGET_CM - v.dist[DIR_LEFT];
+  else if (rw)   err = v.dist[DIR_RIGHT] - CENTER_TARGET_CM;
+  else return 0;
+  if (fabsf(err) < CENTER_DEADBAND_CM) return 0;
+  float c = CENTER_KP_PCT_PER_CM * err;
+  return c > CENTER_MAX_PCT ? CENTER_MAX_PCT : (c < -CENTER_MAX_PCT ? -CENTER_MAX_PCT : c);
+}
+
+// =============================================================================
+//  section: sim_world (code)
+// =============================================================================
+// ---- generated maze tables (sim_mazes.h) ----
+// GENERATED by host_test/gen_mazes.py - do not edit by hand.
+
+static const char* const SIM_MAZE_0[] = {
+  "#########",
+  "#S     G#",
+  "#########",
+};
+static const char* const SIM_MAZE_1[] = {
+  "#########",
+  "#G      #",
+  "#### ####",
+  "#### ####",
+  "####S####",
+  "#########",
+};
+static const char* const SIM_MAZE_2[] = {
+  "#########",
+  "#### ####",
+  "#### ####",
+  "#### ####",
+  "#G      #",
+  "#### ####",
+  "#### ####",
+  "####S####",
+  "#########",
+};
+static const char* const SIM_MAZE_3[] = {
+  "###########",
+  "#### ######",
+  "#### ######",
+  "#S       G#",
+  "###########",
+};
+static const char* const SIM_MAZE_4[] = {
+  "#############",
+  "#           #",
+  "# #### #### #",
+  "# #### #### #",
+  "# ######### #",
+  "# ######### #",
+  "# ######### #",
+  "# ######### #",
+  "# ######### #",
+  "#           #",
+  "###### ######",
+  "######S######",
+  "#############",
+};
+static const char* const SIM_MAZE_5[] = {
+  "############",
+  "#         ##",
+  "# ### ### ##",
+  "# ### ### ##",
+  "#         G#",
+  "# ### ### ##",
+  "# ### ### ##",
+  "#S        ##",
+  "############",
+};
+static const char* const SIM_MAZE_6[] = {
+  "############",
+  "#         ##",
+  "# ### ### ##",
+  "# ### ### ##",
+  "#          #",
+  "# ### ### ##",
+  "# ### ### ##",
+  "#S        ##",
+  "############",
+};
+static const char* const SIM_MAZE_7[] = {
+  "############",
+  "############",
+  "####    ####",
+  "#### ## ####",
+  "#### ## ####",
+  "#S        G#",
+  "############",
+};
+static const char* const SIM_MAZE_8[] = {
+  "#############",
+  "### ### #####",
+  "### ###   ###",
+  "### ### #####",
+  "#S         G#",
+  "##### #######",
+  "##### #######",
+  "##### #######",
+  "#############",
+};
+static const char* const SIM_MAZE_9[] = {
+  "#############",
+  "#### ### ####",
+  "#### ### ####",
+  "#S         G#",
+  "#############",
+};
+
+struct SimMazeDef { const char* name; uint8_t w, h; const char* const* rows; uint8_t startHeading; bool hasGoal; };
+static const SimMazeDef SIM_MAZES[] = {
+  { "corridor", 9, 3, SIM_MAZE_0, 1, true },
+  { "t_junction", 9, 6, SIM_MAZE_1, 0, true },
+  { "four_way", 9, 9, SIM_MAZE_2, 0, true },
+  { "dead_end_branch", 11, 5, SIM_MAZE_3, 1, true },
+  { "circular_ring", 13, 13, SIM_MAZE_4, 0, false },
+  { "multi_loop_goal", 12, 9, SIM_MAZE_5, 0, true },
+  { "multi_loop_explore", 12, 9, SIM_MAZE_6, 0, false },
+  { "loop_back_to_junction", 12, 7, SIM_MAZE_7, 1, true },
+  { "backtracking_tree", 13, 9, SIM_MAZE_8, 1, true },
+  { "similar_junctions", 13, 5, SIM_MAZE_9, 1, true },
+};
+static const uint8_t SIM_MAZE_COUNT = 10;
+
+static SimParams P;
+static const SimMazeDef* maze = &SIM_MAZES[0];
+static float x, y, yaw;                 // cm, cm, degrees clockwise from "up" on the map
+static uint32_t tMs;
+static bool goal, inCollision;
+static uint16_t collisions;
+static float travel, trueRate, simGyroBias;
+static uint32_t rng;
+
+SimParams& simParams() { return P; }
+uint8_t simMazeCount() { return SIM_MAZE_COUNT; }
+const char* simMazeName(uint8_t i) { return SIM_MAZES[i].name; }
+bool simMazeHasGoal(uint8_t i) { return SIM_MAZES[i].hasGoal; }
+uint32_t simNowMs() { return tMs; }
+bool simGoalReached() { return goal; }
+uint16_t simCollisions() { return collisions; }
+float simTravelCm() { return travel; }
+void simMazeInfo(int& w, int& h) { w = maze->w; h = maze->h; }
+
+static uint32_t rnd() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; }
+static float urand() { return (rnd() & 0xFFFFFF) / 16777216.0f; }          // [0,1)
+static float srand_(float a) { return (urand() * 2.0f - 1.0f) * a; }        // [-a,a)
+
+static char cellAt(int cx, int cy) {
+  if (cx < 0 || cy < 0 || cx >= maze->w || cy >= maze->h) return '#';
+  return maze->rows[cy][cx];
+}
+bool simCellOpen(int cx, int cy) { return cellAt(cx, cy) != '#'; }
+static bool wallAt(float px, float py) { return cellAt((int)floorf(px / SIM_CELL_CM), (int)floorf(py / SIM_CELL_CM)) == '#'; }
+
+void simTruthCell(int& cx, int& cy) { cx = (int)floorf(x / SIM_CELL_CM); cy = (int)floorf(y / SIM_CELL_CM); }
+
+void simInit(uint8_t idx, uint32_t seed) {
+  if (idx >= SIM_MAZE_COUNT) idx = 0;
+  maze = &SIM_MAZES[idx];
+  for (int cy = 0; cy < maze->h; cy++)
+    for (int cx = 0; cx < maze->w; cx++)
+      if (maze->rows[cy][cx] == 'S') { x = (cx + 0.5f) * SIM_CELL_CM; y = (cy + 0.5f) * SIM_CELL_CM; }
+  yaw = maze->startHeading * 90.0f;
+  tMs = 0; goal = false; inCollision = false; collisions = 0; travel = 0; trueRate = 0;
+  rng = seed ? seed : 1; simGyroBias = P.gyroBiasDps;
+}
+
+static bool robotHitsWall(float px, float py) {
+  float r = P.robotRadiusCm;
+  return wallAt(px + r, py) || wallAt(px - r, py) || wallAt(px, py + r) || wallAt(px, py - r);
+}
+
+void simAdvance(uint32_t dtMs) {
+  float dt = dtMs / 1000.0f;
+  float l = motorCmdLeft(), r = motorCmdRight();
+  // pivot rotation: calibrated so that +/-TURN_SPEED_PCT for TURN_90_MS gives 90 degrees (before turnRateErr)
+  float dpsPerPct = (90000.0f / TURN_90_MS) / TURN_SPEED_PCT * (1.0f + P.turnRateErrPct / 100.0f);
+  trueRate = 0;
+  if (l * r < 0) { trueRate = 0.5f * (l - r) * dpsPerPct; yaw += trueRate * dt; }
+  // translation (+ kinematic lateral steering from a wheel-speed difference)
+  if (l * r >= 0) {
+    float avg = 0.5f * (l + r);
+    float dist = avg / 100.0f * FULL_SPEED_CM_PER_S * dt;
+    if (dist != 0) {
+      float lat = (l - r) / 100.0f * dist * P.steerGain;
+      float a = yaw * 0.0174532925f;
+      float fx = sinf(a), fy = -cosf(a), rx = -fy, ry = fx;     // forward and right vectors
+      float nx = x + fx * dist + rx * lat, ny = y + fy * dist + ry * lat;
+      if (robotHitsWall(nx, ny)) { if (!inCollision) { collisions++; inCollision = true; } }
+      else { inCollision = false; travel += fabsf(dist); x = nx; y = ny; }
+    }
+  }
+  simGyroBias += srand_(1.0f) * P.gyroBiasWalk * sqrtf(dt) * 1.7f;
+  tMs += dtMs;
+  if (cellAt((int)floorf(x / SIM_CELL_CM), (int)floorf(y / SIM_CELL_CM)) == 'G') goal = true;
+}
+
+float simReadDistance(Dir d) {
+  static const float OFFSET[4] = { 0.0f, -90.0f, 90.0f, 180.0f };   // F, L, R, B (clockwise-positive yaw)
+  float a = (yaw + OFFSET[d]) * 0.0174532925f;
+  float dx = sinf(a), dy = -cosf(a), dist = 0;
+  while (dist < SENSOR_MAX_VALID_CM) {
+    if (wallAt(x + dx * dist, y + dy * dist)) break;
+    dist += 0.5f;
+  }
+  if (dist >= SENSOR_MAX_VALID_CM) dist = SENSOR_MAX_VALID_CM;
+  float u = urand();
+  if (u < P.dropoutProb) return -1.0f;
+  if (u < P.dropoutProb + P.spikeProb) return 3.0f + urand() * 150.0f;
+  float out = dist + srand_(P.noiseCm);
+  if (dist >= SENSOR_MAX_VALID_CM) return SENSOR_MAX_VALID_CM;   // no echo => sensor reports max range
+  return out < SENSOR_MIN_VALID_CM ? SENSOR_MIN_VALID_CM : out;
+}
+
+bool simReadGyroZ(float& dps) { dps = trueRate + simGyroBias + srand_(P.gyroNoiseDps); return true; }
+
+void simPose(float& px, float& py, float& pyaw) { px = x; py = y; pyaw = yaw; }
+
+// =============================================================================
+//  section: maze_original (code)
+// =============================================================================
+// =============================================================================
+//  maze_original.cpp - VERSION 1 (ORIGINAL maze solver)
+//
+//  Rules implemented exactly as specified for V1:
+//   A/B  front blocked: both sides walls => 180 (dead end); one side open => turn there; both => preference
+//   C    front clear => keep moving, keep watching front/left/right continuously
+//   D/E  side opening confirmed (deep enough AND wide enough) => turn into it
+//   7    all four blocked (needs rear sensor) => ERROR
+//  Opening WIDTH is judged from travel estimated as (commanded speed x time): open-loop, no encoders.
+// =============================================================================
+
+// ------------------------------- V1 TUNING (example values) -------------------
+static const float    MIN_OPENING_WIDTH_CM   = 12.0f;  // opening must be this long (estimated) to be valid
+static const float    OPENING_EXTRA_TRAVEL_CM= 0.0f;   // extra travel before turning (centre the pivot; add sensor-to-axle offset)
+static const float    PROGRESS_MIN_CM        = 5.0f;   // travel that counts as "progress" between turns
+static const uint8_t  MAX_TURNS_NO_PROGRESS  = 6;      // endless-turn protection
+static const uint8_t  MAX_REPEATED_DEAD_ENDS = 1;      // dead ends in a row without progress
+static const uint16_t TURN_POLL_MS           = 2;
+static const float    TURN_TIMEOUT_FACTOR    = 2.0f;
+
+enum OrigState : uint8_t { ST_INITIALISING, ST_READING_SENSORS, ST_MOVING_FORWARD, ST_TURNING_LEFT,
+                           ST_TURNING_RIGHT, ST_TURNING_AROUND, ST_DEAD_END, ST_ERROR, ST_STOPPED };
+enum Action : uint8_t { ACT_FORWARD, ACT_TURN_LEFT, ACT_TURN_RIGHT, ACT_TURN_AROUND, ACT_ERROR };
+enum Reason : uint8_t { R_CLEAR, R_DEAD_END, R_FRONT_BLOCKED_BOTH_OPEN, R_FRONT_BLOCKED_LEFT_OPEN,
+                        R_FRONT_BLOCKED_RIGHT_OPEN, R_OPENING_RIGHT, R_OPENING_LEFT, R_WAIT_PREFERRED,
+                        R_ALL_BLOCKED, R_FRONT_INVALID, R_SIDES_UNKNOWN };
+
+struct Perception {
+  WallState wall[DIR_COUNT];
+  float dist[DIR_COUNT]; bool distValid[DIR_COUNT];
+  bool confirmed[2], pending[2];     // index 0 = left, 1 = right
+};
+struct Decision { Action action; Reason reason; };
+struct Tracker { bool armed, active, confirmed; float startOdom; };
+
+static OrigState st = ST_INITIALISING;
+static Tracker trk[2];
+static float odom = 0, odomSinceTurn = 0;
+static uint32_t lastOdomMs = 0;
+static bool needFlush = true;
+static uint8_t turnsNoProgress = 0, deadEndsNoProgress = 0;
+static const char* outcome = "RUNNING";
+static Decision pendingDecision;
+static bool estopHandled = false;
+
+static const bool PREFER_LEFT = (NAV_PREFER_LEFT != 0);
+
+// ------------------------------- text helpers ---------------------------------
+const char* origStateName() {
+  switch (st) {
+    case ST_INITIALISING: return "INITIALISING"; case ST_READING_SENSORS: return "READING_SENSORS";
+    case ST_MOVING_FORWARD: return "MOVING_FORWARD"; case ST_TURNING_LEFT: return "TURNING_LEFT";
+    case ST_TURNING_RIGHT: return "TURNING_RIGHT"; case ST_TURNING_AROUND: return "TURNING_AROUND";
+    case ST_DEAD_END: return "DEAD_END"; case ST_ERROR: return "ERROR"; default: return "STOPPED";
+  }
+}
+const char* origOutcome() { return outcome; }
+bool origFinished() { return st == ST_STOPPED || st == ST_ERROR; }
+
+static const __FlashStringHelper* reasonText(Reason r) {
+  switch (r) {
+    case R_CLEAR: return F("front clear, no valid side opening");
+    case R_DEAD_END: return F("front and both sides blocked (dead end)");
+    case R_FRONT_BLOCKED_BOTH_OPEN: return F("front blocked, both sides open: using preference");
+    case R_FRONT_BLOCKED_LEFT_OPEN: return F("front blocked, only left open");
+    case R_FRONT_BLOCKED_RIGHT_OPEN: return F("front blocked, only right open");
+    case R_OPENING_RIGHT: return F("valid right opening while front clear");
+    case R_OPENING_LEFT: return F("valid left opening while front clear");
+    case R_WAIT_PREFERRED: return F("other side opening still being measured, waiting for preferred side");
+    case R_ALL_BLOCKED: return F("all four directions blocked");
+    case R_FRONT_INVALID: return F("front sensor invalid");
+    default: return F("side sensors unusable");
+  }
+}
+static void printState(WallState s, bool front) {
+  Serial.println(s == WS_WALL ? (front ? F("BLOCKED") : F("WALL")) : (s == WS_OPEN ? F("OPEN") : F("UNKNOWN")));
+}
+static void printDist(const Perception& p, uint8_t d) { if (p.distValid[d]) { Serial.print(F("  (")); Serial.print(p.dist[d], 1); Serial.print(F(" cm)")); } }
+static void printPerception(const Perception& p) {
+  Serial.print(F("FRONT: ")); printState(p.wall[DIR_FRONT], true);
+  Serial.print(F("LEFT: "));  if (p.confirmed[0]) Serial.println(F("OPENING DETECTED")); else printState(p.wall[DIR_LEFT], false);
+  Serial.print(F("RIGHT: ")); if (p.confirmed[1]) Serial.println(F("OPENING DETECTED")); else printState(p.wall[DIR_RIGHT], false);
+  Serial.print(F("BACK: "));  printState(p.wall[DIR_BACK], true);
+}
+
+// ------------------------------- error / state helpers -------------------------
+static void setState(OrigState s) {
+  if (emergencyStopLatched() && s != ST_STOPPED && s != ST_INITIALISING) return;
+  st = s;
+}
+static void enterError(const char* msg) {
+  motorStop(); outcome = msg;
+  Serial.print(F("ERROR: ")); Serial.println(msg);
+  st = ST_ERROR;
+}
+
+// ------------------------------- navigation decision (pure function) -----------
+static Decision decide(const Perception& p) {
+  Decision d = { ACT_FORWARD, R_CLEAR };
+  WallState f = p.wall[DIR_FRONT], l = p.wall[DIR_LEFT], r = p.wall[DIR_RIGHT], b = p.wall[DIR_BACK];
+  if (f == WS_UNKNOWN) { d.action = ACT_ERROR; d.reason = R_FRONT_INVALID; return d; }      // never drive blind
+  bool lOpen = (l == WS_OPEN), rOpen = (r == WS_OPEN);
+  if (f == WS_WALL) {                                                                      // priority 1
+    if (b == WS_WALL && l == WS_WALL && r == WS_WALL) { d.action = ACT_ERROR; d.reason = R_ALL_BLOCKED; return d; }   // 7
+    if (l == WS_WALL && r == WS_WALL) { d.action = ACT_TURN_AROUND; d.reason = R_DEAD_END; return d; }                // 2
+    if (lOpen && rOpen) { d.action = PREFER_LEFT ? ACT_TURN_LEFT : ACT_TURN_RIGHT; d.reason = R_FRONT_BLOCKED_BOTH_OPEN; return d; }
+    if (rOpen) { d.action = ACT_TURN_RIGHT; d.reason = R_FRONT_BLOCKED_RIGHT_OPEN; return d; }                        // 3
+    if (lOpen) { d.action = ACT_TURN_LEFT;  d.reason = R_FRONT_BLOCKED_LEFT_OPEN;  return d; }
+    d.action = ACT_ERROR; d.reason = R_SIDES_UNKNOWN; return d;
+  }
+  bool lc = p.confirmed[0], rc = p.confirmed[1];                                           // front clear
+  int pref = PREFER_LEFT ? 0 : 1;                                                          // preferred side index
+  bool prefConfirmed = pref == 0 ? lc : rc, otherConfirmed = pref == 0 ? rc : lc;
+  if (otherConfirmed && !prefConfirmed && p.pending[pref]) { d.reason = R_WAIT_PREFERRED; return d; }   // consistent policy
+  if (prefConfirmed) { d.action = pref == 0 ? ACT_TURN_LEFT : ACT_TURN_RIGHT; d.reason = pref == 0 ? R_OPENING_LEFT : R_OPENING_RIGHT; return d; }  // 4/5
+  if (otherConfirmed) { d.action = pref == 0 ? ACT_TURN_RIGHT : ACT_TURN_LEFT; d.reason = pref == 0 ? R_OPENING_RIGHT : R_OPENING_LEFT; return d; }
+  return d;                                                                                // 6
+}
+
+// ------------------------------- opening trackers ------------------------------
+static void resetTrackers(bool disarmOpenSides) {
+  for (uint8_t i = 0; i < 2; i++) {
+    trk[i].active = trk[i].confirmed = false;
+    WallState s = sensorsView().state[i == 0 ? DIR_LEFT : DIR_RIGHT];
+    trk[i].armed = !(disarmOpenSides && s == WS_OPEN);     // an opening we are standing in is not a NEW opening
+  }
+}
+static void updateTrackers() {
+  for (uint8_t i = 0; i < 2; i++) {
+    WallState s = sensorsView().state[i == 0 ? DIR_LEFT : DIR_RIGHT];
+    Tracker& t = trk[i];
+    if (s == WS_OPEN) {
+      if (!t.armed) continue;
+      if (!t.active) { t.active = true; t.startOdom = odom; }
+      if (odom - t.startOdom >= MIN_OPENING_WIDTH_CM + OPENING_EXTRA_TRAVEL_CM) {
+        if (!t.confirmed) { Serial.print(i == 0 ? F("LEFT") : F("RIGHT")); Serial.println(F(": OPENING DETECTED")); }
+        t.confirmed = true;
+      }
+    } else {
+      t.active = t.confirmed = false;
+      if (s == WS_WALL) t.armed = true;                    // re-arm only after seeing a wall again
+    }
+  }
+}
+static void buildPerception(Perception& p) {
+  const WallView& v = sensorsView();
+  for (uint8_t d = 0; d < DIR_COUNT; d++) { p.wall[d] = v.state[d]; p.dist[d] = v.dist[d]; p.distValid[d] = v.distValid[d]; }
+  for (uint8_t i = 0; i < 2; i++) { p.confirmed[i] = trk[i].confirmed; p.pending[i] = trk[i].active && !trk[i].confirmed; }
+}
+static void odometryUpdate() {
+  uint32_t now = nowMs(); float dt = (now - lastOdomMs) / 1000.0f; lastOdomMs = now;
+  float v = 0.5f * (motorCmdLeft() + motorCmdRight());        // open-loop estimate (no encoders)
+  if (v > 0) { float cm = v / 100.0f * FULL_SPEED_CM_PER_S * dt; odom += cm; odomSinceTurn += cm; }
+}
+
+// ------------------------------- turning (open-loop timed) ---------------------
+// EXTENSION POINT: replace the timed completion test with gyro/encoder feedback (V2 does this).
+static bool executeTurn(int8_t sign, float deg) {
+  motorStop(); delayMs(MOTOR_SETTLE_MS);
+  uint32_t t0 = nowMs();
+  uint32_t duration = (uint32_t)(TURN_90_MS * deg / 90.0f);
+  uint32_t timeout = (uint32_t)(duration * TURN_TIMEOUT_FACTOR) + 50;
+  motorPivot(sign, TURN_SPEED_PCT);
+  bool ok = true;
+  while (nowMs() - t0 < duration) {
+    if (emergencyStopLatched()) { ok = false; break; }
+    if (nowMs() - t0 > timeout) { ok = false; break; }
+    delayMs(TURN_POLL_MS);
+  }
+  motorStop(); delayMs(MOTOR_SETTLE_MS);
+  return ok && !emergencyStopLatched();
+}
+static void finishTurn(bool ok) {
+  if (!ok) { if (emergencyStopLatched()) setState(ST_STOPPED); else enterError("turn timeout"); return; }
+  odomSinceTurn = 0; needFlush = true; setState(ST_READING_SENSORS);
+}
+
+// ------------------------------- guards ----------------------------------------
+static bool registerTurn(Action a) {
+  if (odomSinceTurn >= PROGRESS_MIN_CM) { turnsNoProgress = 0; deadEndsNoProgress = 0; }
+  turnsNoProgress++;
+  if (a == ACT_TURN_AROUND) deadEndsNoProgress++;
+  if (deadEndsNoProgress > MAX_REPEATED_DEAD_ENDS) { enterError("repeated dead ends without progress"); return false; }
+  if (turnsNoProgress > MAX_TURNS_NO_PROGRESS) { enterError("endless turning loop (turns without progress)"); return false; }
+  return true;
+}
+
+// ------------------------------- state handlers --------------------------------
+static void stateInitialising() {
+  const char* why = "";
+  Serial.println(F("=== V1 ORIGINAL maze solver ==="));
+  motorsInit(); sensorsInit(); motorStop();
+  if (!sensorsConfigOk(&why)) { enterError("bad sensor configuration"); return; }
+  odom = odomSinceTurn = 0; turnsNoProgress = deadEndsNoProgress = 0; needFlush = true; outcome = "RUNNING";
+  setState(ST_READING_SENSORS);
+}
+
+static void stateReading() {
+  motorStop();
+  if (needFlush) sensorsFlush();
+  sensorsFillWindow();
+  if (emergencyStopLatched()) { setState(ST_STOPPED); return; }
+  if (needFlush) { resetTrackers(true); needFlush = false; }
+  Perception p; buildPerception(p);
+  Decision d = decide(p);
+  Serial.println(F("----")); printPerception(p);
+  Serial.print(F("DECISION: "));
+  switch (d.action) {
+    case ACT_FORWARD: Serial.println(F("GO FORWARD")); break; case ACT_TURN_LEFT: Serial.println(F("TURN LEFT")); break;
+    case ACT_TURN_RIGHT: Serial.println(F("TURN RIGHT")); break; case ACT_TURN_AROUND: Serial.println(F("TURN AROUND")); break;
+    default: Serial.println(F("ERROR")); break;
+  }
+  Serial.print(F("WHY: ")); Serial.println(reasonText(d.reason));
+  pendingDecision = d;
+  switch (d.action) {
+    case ACT_FORWARD: Serial.println(F("ACTION: RESUME FORWARD MOVEMENT")); lastOdomMs = nowMs(); setState(ST_MOVING_FORWARD); break;
+    case ACT_TURN_LEFT:   if (registerTurn(d.action)) setState(ST_TURNING_LEFT); break;
+    case ACT_TURN_RIGHT:  if (registerTurn(d.action)) setState(ST_TURNING_RIGHT); break;
+    case ACT_TURN_AROUND: if (registerTurn(d.action)) setState(ST_DEAD_END); break;
+    default:
+      enterError(d.reason == R_ALL_BLOCKED ? "all directions blocked (sensor or logic error)" :
+                 d.reason == R_FRONT_INVALID ? "front sensor invalid" : "side sensors unusable at a decision point");
+  }
+}
+
+static void stateMoving() {
+  sensorsReadAll(); odometryUpdate(); updateTrackers();
+  if (emergencyStopLatched()) { setState(ST_STOPPED); return; }
+  Perception p; buildPerception(p);
+  Decision d = decide(p);
+  if (d.action == ACT_FORWARD) {
+    const WallView& v = sensorsView();
+    float base = (v.distValid[DIR_FRONT] && v.dist[DIR_FRONT] < FRONT_SLOW_CM) ? SLOW_SPEED_PCT : BASE_SPEED_PCT;
+    float c = wallCenteringCorrectionPct(v);
+    setMotorSpeeds(base + c, base - c);
+    delayMs(SENSOR_INTERVAL_MS);
+    return;
+  }
+  motorStop();                                              // stop BEFORE evaluating / turning
+  Serial.println(F("ACTION: STOP MOTORS"));
+  needFlush = false; setState(ST_READING_SENSORS);          // re-read on a stopped robot, then decide
+}
+
+static void stateTurning(int8_t sign, float deg) {
+  Serial.print(F("ACTION: ROTATE ")); Serial.print((int)deg); Serial.print(F(" DEGREES "));
+  Serial.println(deg > 100 ? F("AROUND") : (sign > 0 ? F("RIGHT") : F("LEFT")));
+  finishTurn(executeTurn(sign, deg));
+}
+
+// ------------------------------- public API -------------------------------------
+void origInit() { st = ST_INITIALISING; outcome = "RUNNING"; }
+void origHalt() { motorStop(); if (st != ST_ERROR) { st = ST_STOPPED; outcome = "STOPPED"; } }
+
+void origStep() {
+  platformPoll();
+  if (emergencyStopLatched()) {
+    if (!estopHandled) { estopHandled = true; motorStop(); Serial.println(F("EMERGENCY STOP")); outcome = "EMERGENCY STOP"; st = ST_STOPPED; }
+    if (platformResetRequested()) { emergencyStopClear(); estopHandled = false; st = ST_INITIALISING; }
+    return;
+  }
+  if (platformResetRequested() && (st == ST_STOPPED || st == ST_ERROR)) st = ST_INITIALISING;
+  switch (st) {
+    case ST_INITIALISING:     stateInitialising(); break;
+    case ST_READING_SENSORS:  stateReading(); break;
+    case ST_MOVING_FORWARD:   stateMoving(); break;
+    case ST_TURNING_LEFT:     stateTurning(-1, 90); break;
+    case ST_TURNING_RIGHT:    stateTurning(+1, 90); break;
+    case ST_DEAD_END:         Serial.println(F("DEAD END: three directions blocked")); setState(ST_TURNING_AROUND); break;
+    case ST_TURNING_AROUND:   stateTurning(+1, 180); break;
+    default: motorStop(); break;                            // ERROR / STOPPED: motors stay off
+  }
+}
+
+// =============================================================================
+//  setup / loop
+// =============================================================================
+void setup() {
+  platformInit();
+#if SIMULATION_MODE
+  simInit(0);
+  Serial.println(F("*** SIMULATION MODE - virtual maze, no hardware is driven ***"));
+#endif
+  origInit();
+}
+
+void loop() {
+  origStep();
+}
