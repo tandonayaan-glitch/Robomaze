@@ -3,6 +3,7 @@
 #include "maze_smart.h"
 #include "motor_control.h"
 #include "platform.h"
+#include "data_log.h"
 
 // Exactly one algorithm is active. The inactive one is halted and is never stepped.
 static uint8_t active = 1;
@@ -11,6 +12,7 @@ void navInit(uint8_t algo) {
   platformSetTickHook(0);
   motorStop();
   active = (algo == 2) ? 2 : 1;
+  logLine("NAV", "start algorithm=%d", (int)active);
   if (active == 1) origInit(); else smartInit();
 }
 
@@ -20,6 +22,7 @@ bool navSwitch(uint8_t algo) {
   if (!navFinished() && !emergencyStopLatched()) { Serial.println(F("SWITCH REFUSED: stop the robot first (send 'x')")); return false; }
   origHalt(); smartHalt(); emergencyStopClear();
   Serial.print(F("SWITCHING to algorithm ")); Serial.println((int)algo);
+  logLine("NAV", "switch to algorithm=%d", (int)algo);
   navInit(algo);
   return true;
 }

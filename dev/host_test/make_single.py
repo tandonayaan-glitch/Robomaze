@@ -22,12 +22,12 @@ def strip(name, text):
 
 COMMON_H = ['sensor_config.h']
 V1 = dict(out='V1.ino', title='VERSION 1 - ORIGINAL maze solver (greedy reactive, ultrasonic only, timed turns)',
-  headers=['sensor_config.h','platform.h','motor_control.h','sensor_manager.h','sim_world.h','maze_original.h'],
-  cpps=['motor_control.cpp','platform.cpp','sensor_manager.cpp','sim_world.cpp','maze_original.cpp'],
+  headers=['sensor_config.h','data_log.h','platform.h','motor_control.h','sensor_manager.h','sim_world.h','maze_original.h'],
+  cpps=['data_log.cpp','motor_control.cpp','platform.cpp','sensor_manager.cpp','sim_world.cpp','maze_original.cpp'],
   init='origInit', step='origStep')
 V2 = dict(out='V2.ino', title='VERSION 2 - EVERYTHING: ORIGINAL (V1) + SMART (V2) algorithms + selector, in one sketch',
-  headers=['sensor_config.h','maze_smart_config.h','platform.h','motor_control.h','sensor_manager.h','sim_world.h','imu_mpu.h','heading_tracker.h','maze_memory.h','loop_detection.h','maze_original.h','maze_smart.h','nav_selector.h'],
-  cpps=['motor_control.cpp','platform.cpp','sensor_manager.cpp','sim_world.cpp','imu_mpu.cpp','heading_tracker.cpp','maze_memory.cpp','loop_detection.cpp','maze_original.cpp','maze_smart.cpp','nav_selector.cpp'],
+  headers=['sensor_config.h','data_log.h','maze_smart_config.h','platform.h','motor_control.h','sensor_manager.h','sim_world.h','imu_mpu.h','heading_tracker.h','maze_memory.h','loop_detection.h','maze_original.h','maze_smart.h','nav_selector.h'],
+  cpps=['data_log.cpp','motor_control.cpp','platform.cpp','sensor_manager.cpp','sim_world.cpp','imu_mpu.cpp','heading_tracker.cpp','maze_memory.cpp','loop_detection.cpp','maze_original.cpp','maze_smart.cpp','nav_selector.cpp'],
   init='navInit', step='navStep', selector=True)
 
 def build(v):

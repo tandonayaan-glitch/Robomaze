@@ -3,6 +3,9 @@
 #include "motor_control.h"
 #include "platform.h"
 #include "maze_smart_config.h"
+#include "data_log.h"
+
+static uint32_t gyroSampleCount = 0;   // for LOG_GYRO_EVERY_N decimation
 
 static float heading = 0, bias = 0, rateF = 0, driftTotal = 0, lastSnapErr = 0;
 static bool calibrated = false, confident = false;
@@ -34,6 +37,7 @@ bool headingCalibrate() {
     bias = mean; heading = 0; rateF = 0; driftTotal = 0; lastSnapErr = 0;
     lastUs = nowUs(); calibrated = true; confident = true;
     Serial.print(F("GYRO CAL OK: bias=")); Serial.print(bias, 3); Serial.print(F(" dps, noise sd=")); Serial.println(sd, 3);
+    logLine("GYRO_CAL", "ok bias=%.4f sd=%.4f accel_g=%.3f", bias, sd, accG);
     return true;
   }
   calibrated = false; confident = false;
@@ -52,6 +56,8 @@ void headingUpdate() {
   rateF += GYRO_FILTER_ALPHA * (r - rateF);                            // light low-pass
   float use = (fabsf(rateF) < GYRO_DEADBAND_DPS) ? 0.0f : rateF;       // deadband
   heading += use * dt;
+  if (++gyroSampleCount % LOG_GYRO_EVERY_N == 0)                       // raw gyro dps and integrated heading
+    logLine("GYRO", "raw=%.2f hdg=%.2f", g, heading);
 }
 
 void headingZeroRateUpdate() {                                         // zero-velocity update while stopped
@@ -63,6 +69,7 @@ void headingZeroRateUpdate() {                                         // zero-v
   if (sqrtf(var > 0 ? var : 0) > GYRO_CAL_MAX_STD_DPS) return;         // not really stationary: ignore
   if (fabsf(mean - bias) > 3.0f) return;                               // implausible jump: ignore
   bias += GYRO_ZUPT_BLEND * (mean - bias);
+  logLine("ZUPT", "stopped mean=%.4f bias=%.4f", mean, bias);
 }
 
 // ---------------------------------------------------------------- snapping / drift
@@ -73,10 +80,12 @@ bool headingSnap() {
     if (fabsf(err) > DRIFT_WARN_DEG * 0.5f) { Serial.print(F("HEADING: large snap correction ")); Serial.println(err, 1); }
     driftTotal += err; lastSnapErr = err; heading = q * 90.0f;
     confident = fabsf(err) <= HEADING_CONF_TOL_DEG;
+    logLine("SNAP", "ok err=%.2f hdg=%.1f confident=%d", err, heading, (int)confident);
     return true;
   }
   lastSnapErr = err; confident = false;                                // far from any axis: do NOT force it
   Serial.print(F("HEADING UNCERTAIN: off-axis by ")); Serial.print(err, 1); Serial.println(F(" deg"));
+  logLine("SNAP", "uncertain off_axis=%.2f hdg=%.1f", err, heading);
   return false;
 }
 
@@ -91,6 +100,7 @@ static TurnClass classify(float rot) {
 bool headingTurn(int8_t sign, float target, TurnRecord& rec) {
   motorStop(); delayMs(MOTOR_SETTLE_MS);
   float start = heading; rec.prevDeg = start; rec.dir = sign; rec.ok = true;
+  logLine("TURN_START", "dir=%d target=%.1f from_hdg=%.2f", (int)sign, target, start);
   uint32_t t0 = nowMs(), timeout = 2500 + (uint32_t)(target * 25.0f);
   // phase 1: fast, then fine speed, stop slightly early
   while (true) {
@@ -117,6 +127,8 @@ bool headingTurn(int8_t sign, float target, TurnRecord& rec) {
   rec.newDeg = heading; rec.rotationDeg = heading - start; rec.cls = classify(rec.rotationDeg);
   if (fabsf(target - rec.rotationDeg * sign) > TURN_TOLERANCE_DEG * 2.0f) rec.ok = false;
   lastTurn = rec;
+  logLine("TURN_END", "dir=%d target=%.1f rot=%.2f new_hdg=%.2f ok=%d cls=%d",
+          (int)rec.dir, target, rec.rotationDeg, rec.newDeg, (int)rec.ok, (int)rec.cls);
   Serial.print(F("TURN RECORD: prev=")); Serial.print(rec.prevDeg, 1); Serial.print(F(" new=")); Serial.print(rec.newDeg, 1);
   Serial.print(F(" rot=")); Serial.print(rec.rotationDeg, 1); Serial.print(rec.dir > 0 ? F(" RIGHT ") : F(" LEFT "));
   Serial.println(rec.cls == TURN_ABOUT_90 ? F("~90") : (rec.cls == TURN_ABOUT_180 ? F("~180") : F("OTHER ANGLE")));

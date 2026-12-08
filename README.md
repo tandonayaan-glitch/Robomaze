@@ -18,7 +18,51 @@ Each file has its own copy of the pin/threshold section ("section: sensor_config
 2. Edit the "sensor_config" section: real pins, `#define SIMULATION_MODE 0`, calibration values. V2 also has a "maze_smart_config" section.
 3. V2 needs the `Wire` library (bundled) and ~1 KB RAM for the maze graph (`MAX_NODES`). Don't use a 2 KB-RAM board without lowering it.
 4. First test with the wheels **off the ground**: check motor directions (`LEFT/RIGHT_MOTOR_REVERSED`), then `IMU_YAW_AXIS_SIGN` (V2: a right turn must read positive), then sensor readings.
-5. Serial Monitor 115200: `x` = emergency stop, `r` = restart after a stop/error (V2.ino also `1`/`2`). Fit a **hardware** kill switch on the battery; the software e-stop is only polled.
+5. Serial Monitor 115200: `x` = emergency stop, `r` = restart after a stop/error (V2.ino also `1`/`2`), `l` = dump the flash log, `K` = erase the flash log (`l` and `K` only while stopped). Fit a **hardware** kill switch on the battery; the software e-stop is only polled.
+
+## Data log (everything the robot does, saved on the ESP32)
+
+Every run writes a text file, `/robot_log.txt`, to the ESP32's on-board flash (LittleFS). The file is kept across reboots until you erase it with `K`. The same logger runs on the PC simulator, where it writes `robot_log.txt` in the current folder.
+
+Each line is `<milliseconds since boot> <TAG> <text>`:
+
+| Tag | When | Example |
+|---|---|---|
+| `BOOT` | every start | `0 BOOT log start sim=0 nav=2 gyro_every_n=10 budget_bytes=...` |
+| `NAV` | algorithm started or switched | `0 NAV start algorithm=2` |
+| `MOTOR` | every change of commanded speed, for both motors (`L` left, `R` right, -100..100) | `1234 MOTOR L=45.0 R=-45.0` (a turn shows up as opposite signs) |
+| `ESTOP` | e-stop latched or cleared (once per press) | `5000 ESTOP latched` |
+| `SENS` | every ultrasonic sweep: raw cm per sensor (F, L, R, B; `-1` = no valid echo, `-9` = not installed) and state per sensor (`W` wall, `O` open, `U` unknown) | `812 SENS F=23.4 L=9.8 R=31.0 B=-9.0 st=UWOU` |
+| `GYRO` | gyro samples, every `LOG_GYRO_EVERY_N`th (default 10): raw deg/s and integrated heading | `830 GYRO raw=0.42 hdg=37.10` |
+| `GYRO_CAL`, `ZUPT`, `SNAP` | gyro calibration, zero-rate update, heading snap to 90° | |
+| `TURN_START`, `TURN_END` | every closed-loop turn (V2): target, angle actually turned, class (0 other, 1 about 90°, 2 about 180°), ok flag | |
+| `DECIDE`, `EVENT`, `RECOVERY` | V2 decisions, node/match/merge events, loop recovery | |
+| `ERROR` | any error stop | |
+
+V1's source is checksum-frozen, so V1 does not log its own decisions. Its motor and sensor lines still record everything it does.
+
+**Storage.** Measured on the simulator, a run uses about 2.6 KB per second. The data partition depends on the Arduino partition scheme you pick (Tools > Partition Scheme). Roughly: the default 4 MB scheme gives about 1.3 MB, so about 8 minutes of run. Set `LOG_GYRO_EVERY_N` lower (down to 1) for more gyro detail, at the cost of run length. The log stops at the reserved limit and writes one `LOG FULL` line. If you need hours, use a bigger data partition, or an SD card (not implemented).
+
+**Getting the file back.** Pick one:
+
+1. **Script (recommended).** Needs Python 3 and pyserial (`pip install pyserial`). Close the Arduino Serial Monitor first, since only one program can hold the port:
+
+   ```bash
+   cd dev/host_test
+   python3 extract_log.py /dev/ttyUSB0 my_run1.txt
+   ```
+
+   On Windows use the COM port, e.g. `python extract_log.py COM5 my_run1.txt`. The script sends `x` (stop) and then `l` (dump), and saves the text between the markers. You can also re-parse a saved Serial capture with `python3 extract_log.py --from-capture saved.txt my_run1.txt`.
+2. **Serial Monitor by hand.** Send `x`, then `l`. The text appears between `=== LOG DUMP BEGIN ===` and `=== LOG DUMP END ===`. Copy it into a file. This is slow for long logs.
+3. **Raw flash read** (no firmware needed, works even if the sketch is broken). Find the LittleFS partition offset and size in your partition table, then:
+
+   ```bash
+   esptool.py --port /dev/ttyUSB0 read_flash <offset> <size> flash_fs.bin
+   ```
+
+   The result is a LittleFS image, which the `littlefs-python` tool (or `mklittlefs` in the ESP32 tool chain) can unpack. Offsets depend on the partition scheme, so read them from the partition table first.
+
+Erasing: send `K` (only while stopped). It deletes the file and starts a new one.
 
 Default is `SIMULATION_MODE 1` (virtual maze, no hardware driven) so the file runs safely before wiring exists.
 

@@ -1,4 +1,5 @@
 #include "motor_control.h"
+#include "data_log.h"
 
 static float cmdL = 0, cmdR = 0;
 static bool  estopLatched = false;
@@ -31,6 +32,7 @@ void motorsInit() {
 void setMotorSpeeds(float l, float r) {
   if (estopLatched) l = r = 0;
   l = clampf(l, -100, 100); r = clampf(r, -100, 100);
+  if (l != cmdL || r != cmdR) logLine("MOTOR", "L=%.1f R=%.1f", l, r);   // every change of commanded speed
   cmdL = l; cmdR = r;
 #if !SIMULATION_MODE
   float tl = (l == 0) ? 0 : clampf(l + LEFT_MOTOR_TRIM_PCT * (l > 0 ? 1 : -1), -100, 100);
@@ -44,8 +46,14 @@ void motorForward(float pct) { setMotorSpeeds(pct, pct); }
 void motorPivot(int8_t sign, float pct) { setMotorSpeeds(sign * pct, -sign * pct); }
 void motorStop() { setMotorSpeeds(0, 0); }
 
-void emergencyStop() { estopLatched = true; setMotorSpeeds(0, 0); }
+void emergencyStop() {
+  if (!estopLatched) logLine("ESTOP", "latched");          // logged once per press, not every poll
+  estopLatched = true; setMotorSpeeds(0, 0);
+}
 bool emergencyStopLatched() { return estopLatched; }
-void emergencyStopClear() { estopLatched = false; }
+void emergencyStopClear() {
+  if (estopLatched) logLine("ESTOP", "cleared");
+  estopLatched = false;
+}
 float motorCmdLeft() { return cmdL; }
 float motorCmdRight() { return cmdR; }

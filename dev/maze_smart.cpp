@@ -21,6 +21,7 @@
 #include "maze_memory.h"
 #include "loop_detection.h"
 #include "maze_smart_config.h"
+#include "data_log.h"
 
 enum SmState : uint8_t { SM_INITIALISING, SM_FOLLOWING, SM_ARRIVED, SM_TURNING, SM_BACKTRACKING, SM_RECOVERY,
                          SM_COMPLETE, SM_ERROR, SM_STOPPED };
@@ -51,9 +52,16 @@ const char* smartStateName() {
     case SM_RECOVERY: return "LOOP_RECOVERY"; case SM_COMPLETE: return "COMPLETE"; case SM_ERROR: return "ERROR"; default: return "STOPPED";
   }
 }
-static void emit(uint8_t ev, int8_t a, int8_t b) { if (hook) hook(ev, a, b); }
+static void emit(uint8_t ev, int8_t a, int8_t b) {
+  logLine("EVENT", "sev=%d a=%d b=%d", (int)ev, (int)a, (int)b);     // every node / match / merge event
+  if (hook) hook(ev, a, b);
+}
 
-static void enterError(const char* msg) { motorStop(); outcome = msg; st = SM_ERROR; Serial.print(F("ERROR: ")); Serial.println(msg); }
+static void enterError(const char* msg) {
+  motorStop(); outcome = msg; st = SM_ERROR;
+  Serial.print(F("ERROR: ")); Serial.println(msg);
+  logLine("ERROR", "%s", msg);
+}
 static void setState(SmState s) { if (emergencyStopLatched() && s != SM_STOPPED && s != SM_INITIALISING) return; st = s; }
 
 // ------------------------------------------------------------------ printing helpers
@@ -156,6 +164,7 @@ static void enterComplete() {
 static void loopRecovery(const __FlashStringHelper* why) {
   setState(SM_RECOVERY); motorStop(); stats.recoveries++;
   Serial.print(F("LOOP RECOVERY: ")); Serial.println(why);
+  logLine("RECOVERY", "%s", (const char*)why);
   Serial.println(F("  1) stop  2) re-check stored fingerprints  3) check route history  4) force-resolve pending possible matches"));
   for (uint8_t i = 0; i < memCount(); i++) {
     Node& n = memNode(i);
@@ -270,6 +279,7 @@ static void processNode(const WallView& v) {
   Serial.print(F("DECISION: leave through world quadrant ")); Serial.print((int)q);
   uint8_t delta = ((uint8_t)q - hq) & 3;
   Serial.println(delta == 0 ? F(" (straight on)") : delta == 1 ? F(" (turn right)") : delta == 3 ? F(" (turn left)") : F(" (turn around)"));
+  logLine("DECIDE", "node=%d quadrant=%d heading_quadrant=%d delta=%d", (int)id, (int)q, (int)hq, (int)delta);
   Node& M = memNode(id);
   if (M.ex[q].status == EX_UNEXPLORED) { M.ex[q].status = EX_EXPLORED; M.ex[q].to = TO_PENDING; }
   departNode = id; departQ = (uint8_t)q; edgeCorners = 0; edgeMoveMs = 0;

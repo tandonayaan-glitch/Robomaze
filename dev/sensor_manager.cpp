@@ -1,6 +1,7 @@
 #include "sensor_manager.h"
 #include "platform.h"
 #include "sim_world.h"
+#include "data_log.h"
 
 struct Channel {
   float s[SAMPLE_WINDOW];     // raw samples, -1 = invalid
@@ -80,14 +81,21 @@ static void publish() {
   }
 }
 
+static char stateChar(WallState s) { return s == WS_WALL ? 'W' : (s == WS_OPEN ? 'O' : 'U'); }
+
 void sensorsReadAll() {
+  float raw[DIR_COUNT];
   for (uint8_t d = 0; d < DIR_COUNT; d++) {
-    if (!SENSOR_CFG[d].installed) continue;
-    pushSample(ch[d], readRawCm((Dir)d));
+    if (!SENSOR_CFG[d].installed) { raw[d] = -9.0f; continue; }     // -9 = not installed
+    raw[d] = readRawCm((Dir)d);
+    pushSample(ch[d], raw[d]);
     delayMs(INTER_SENSOR_DELAY_MS);
   }
   for (uint8_t d = 0; d < DIR_COUNT; d++) classify(d);
   publish();
+  // one line per sweep: raw cm per sensor (F L R B), then state per sensor (W=wall O=open U=unknown)
+  logLine("SENS", "F=%.1f L=%.1f R=%.1f B=%.1f st=%c%c%c%c", raw[DIR_FRONT], raw[DIR_LEFT], raw[DIR_RIGHT], raw[DIR_BACK],
+          stateChar(ch[DIR_FRONT].state), stateChar(ch[DIR_LEFT].state), stateChar(ch[DIR_RIGHT].state), stateChar(ch[DIR_BACK].state));
 }
 
 void sensorsFillWindow() {

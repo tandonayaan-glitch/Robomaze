@@ -119,6 +119,36 @@ static const float   CENTER_DEADBAND_CM   = 1.0f;
 static const float   SIM_CELL_CM          = 20.0f;
 
 // =============================================================================
+//  section: data_log (declarations)
+// =============================================================================
+// data_log.h - persistent text log of everything the robot does.
+//   ESP32 (Arduino core):  one text file on the on-board LittleFS flash, /robot_log.txt
+//   PC build (HOST_BUILD): robot_log.txt in the current folder (for testing the logger itself)
+//   other boards:          logging is off (no file system assumed)
+//
+// Each line:  <millis> <TAG> <text>
+// Read it back over USB: send 'l' on the Serial Monitor (the robot must be stopped: send 'x' first).
+// Erase it:              send 'K' (also only when stopped).
+
+// Log every Nth gyro sample (1 = every sample). Gyro lines are the biggest stream. Measured on the
+// PC simulator: ~2.6 KB per second of run at N=10, so a ~1.3 MB data partition holds about 8 minutes.
+// N=1 fills it in about a minute. See README "Data log" for partition sizes.
+#ifndef LOG_GYRO_EVERY_N
+#define LOG_GYRO_EVERY_N 10
+#endif
+#ifndef NAV_ALGORITHM          // V1.ino has no selector and so no define; V1 is algorithm 1
+#define NAV_ALGORITHM 1
+#endif
+
+void logInit();                                          // called from platformInit()
+bool logEnabled();
+void logLine(const char* tag, const char* fmt, ...);     // one line: "<ms> <TAG> <formatted text>"
+void logFlush();                                         // push buffered bytes to flash
+void logDumpToSerial();                                  // prints the whole file between markers
+void logErase();                                         // deletes the file and starts a new one
+uint32_t logBytesWritten();                              // bytes written since boot (this run)
+
+// =============================================================================
 //  section: platform (declarations)
 // =============================================================================
 // platform.h - time, delays, serial commands. In SIMULATION_MODE time is virtual and delayMs()
@@ -220,6 +250,154 @@ const char* origStateName();
 const char* origOutcome();        // "RUNNING", "STOPPED", or the error text
 
 // =============================================================================
+//  section: data_log (code)
+// =============================================================================
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+
+// Keep this much flash free for the filesystem itself, never give it to the log.
+static const uint32_t RESERVE_BYTES   = 16384;
+static const uint32_t FLUSH_EVERY_MS  = 1000;     // at most ~1 s of data can be lost on power loss
+static const size_t   LINE_MAX        = 200;
+static const size_t   CHUNK_BYTES     = 128;
+
+static bool     enabled = false;
+static bool     fullReported = false;
+static uint32_t budget = 0;            // bytes the log may still write (host: effectively unlimited)
+static uint32_t written = 0;           // bytes written this run
+static uint32_t lastFlushMs = 0;
+
+// ============================================================ storage backends
+#if defined(HOST_BUILD)
+// ---------------------------------------------------------------- PC build
+static const char* PATH = "robot_log.txt";
+static const bool  TRUNCATE_ON_BOOT = true;     // every PC run starts a fresh log
+static FILE* fh = 0;
+static bool fsOpenAppend(bool truncate) { if (fh) fclose(fh); fh = fopen(PATH, truncate ? "w" : "a"); return fh != 0; }
+static void fsClose() { if (fh) { fclose(fh); fh = 0; } }
+static void fsWrite(const char* s, size_t n) { if (fh) fwrite(s, 1, n, fh); }
+static void fsFlush() { if (fh) fflush(fh); }
+static void fsRecomputeBudget() { budget = 0xFFFFFFFFu; }       // no practical limit on a PC
+static void fsReadAllToSerial() {
+  FILE* r = fopen(PATH, "r"); if (!r) return;
+  char buf[CHUNK_BYTES + 1]; size_t n;
+  while ((n = fread(buf, 1, CHUNK_BYTES, r)) > 0) { buf[n] = 0; Serial.print(buf); }
+  fclose(r);
+}
+static void fsRemove() { fsClose(); remove(PATH); }
+
+#elif defined(ESP32)
+// ---------------------------------------------------------------- ESP32 (LittleFS on flash)
+#include <LittleFS.h>
+static const char* PATH = "/robot_log.txt";
+static const bool  TRUNCATE_ON_BOOT = false;    // keep the log across reboots until 'K' is sent
+static File fh;
+static bool fsOpenAppend(bool truncate) {
+  if (fh) fh.close();
+  fh = LittleFS.open(PATH, truncate ? FILE_WRITE : FILE_APPEND);
+  return (bool)fh;
+}
+static void fsClose() { if (fh) fh.close(); }
+static void fsWrite(const char* s, size_t n) { if (fh) fh.write((const uint8_t*)s, n); }
+static void fsFlush() { if (fh) fh.flush(); }
+static void fsRecomputeBudget() {
+  uint32_t total = LittleFS.totalBytes(), used = LittleFS.usedBytes();
+  uint32_t freeBytes = total > used ? total - used : 0;
+  budget = freeBytes > RESERVE_BYTES ? freeBytes - RESERVE_BYTES : 0;
+}
+static void fsReadAllToSerial() {
+  File r = LittleFS.open(PATH, FILE_READ);
+  if (!r) return;
+  char buf[CHUNK_BYTES + 1];
+  while (r.available()) {
+    size_t n = r.read((uint8_t*)buf, CHUNK_BYTES);
+    buf[n] = 0; Serial.print(buf);
+  }
+  r.close();
+}
+static void fsRemove() { fsClose(); LittleFS.remove(PATH); }
+
+#else
+// ---------------------------------------------------------------- other boards: no logging
+static bool fsOpenAppend(bool) { return false; }
+static void fsClose() {}
+static void fsWrite(const char*, size_t) {}
+static void fsFlush() {}
+static void fsRecomputeBudget() { budget = 0; }
+static void fsReadAllToSerial() {}
+static void fsRemove() {}
+static const bool TRUNCATE_ON_BOOT = false;
+#endif
+
+// ============================================================ public API
+bool logEnabled() { return enabled; }
+uint32_t logBytesWritten() { return written; }
+
+void logInit() {
+#if defined(ESP32) && !defined(HOST_BUILD)
+  if (!LittleFS.begin(true)) { Serial.println(F("LOG: LittleFS mount failed, logging OFF")); enabled = false; return; }
+#endif
+  enabled = fsOpenAppend(TRUNCATE_ON_BOOT);
+  fsRecomputeBudget();
+  written = 0; fullReported = false; lastFlushMs = nowMs();
+  if (!enabled) { Serial.println(F("LOG: cannot open log file, logging OFF")); return; }
+  logLine("BOOT", "log start sim=%d nav=%d gyro_every_n=%d budget_bytes=%lu",
+          (int)SIMULATION_MODE, (int)NAV_ALGORITHM, (int)LOG_GYRO_EVERY_N, (unsigned long)budget);
+}
+
+void logLine(const char* tag, const char* fmt, ...) {
+  if (!enabled) return;
+  char line[LINE_MAX];
+  int n = snprintf(line, sizeof line, "%lu %s ", (unsigned long)nowMs(), tag);
+  if (n < 0) return;
+  if ((size_t)n >= sizeof line) n = sizeof line - 1;
+  va_list ap; va_start(ap, fmt);
+  int m = vsnprintf(line + n, sizeof line - n, fmt, ap);
+  va_end(ap);
+  size_t avail = sizeof line - n - 1;                       // room for text before the newline
+  size_t textLen = m < 0 ? 0 : ((size_t)m < avail ? (size_t)m : avail);
+  size_t len = (size_t)n + textLen;
+  line[len++] = '\n';
+
+  if (len > budget) {                          // out of space: say so once, then drop lines
+    if (!fullReported) {
+      fullReported = true;
+      static const char msg[] = "LOG FULL: flash budget used up, later lines are not stored (send 'K' to erase)\n";
+      fsWrite(msg, sizeof msg - 1); fsFlush();
+    }
+    return;
+  }
+  fsWrite(line, len);
+  budget -= (uint32_t)len; written += (uint32_t)len;
+  uint32_t now = nowMs();
+  if (now - lastFlushMs >= FLUSH_EVERY_MS) { fsFlush(); lastFlushMs = now; }
+}
+
+void logFlush() { fsFlush(); lastFlushMs = nowMs(); }
+
+void logDumpToSerial() {
+  if (!enabled) { Serial.println(F("LOG: not available")); return; }
+  fsClose();                                    // make sure every byte is on the medium
+  fsFlush();
+  Serial.println(F("=== LOG DUMP BEGIN ==="));
+  fsReadAllToSerial();
+  Serial.println();
+  Serial.println(F("=== LOG DUMP END ==="));
+  fsOpenAppend(false);                          // back to appending
+}
+
+void logErase() {
+  if (!enabled) return;
+  fsRemove();
+  enabled = fsOpenAppend(true);
+  fsRecomputeBudget();
+  written = 0; fullReported = false;
+  Serial.println(F("LOG ERASED"));
+  logLine("BOOT", "log erased, new log start");
+}
+
+// =============================================================================
 //  section: motor_control (code)
 // =============================================================================
 static float cmdL = 0, cmdR = 0;
@@ -253,6 +431,7 @@ void motorsInit() {
 void setMotorSpeeds(float l, float r) {
   if (estopLatched) l = r = 0;
   l = clampf(l, -100, 100); r = clampf(r, -100, 100);
+  if (l != cmdL || r != cmdR) logLine("MOTOR", "L=%.1f R=%.1f", l, r);   // every change of commanded speed
   cmdL = l; cmdR = r;
 #if !SIMULATION_MODE
   float tl = (l == 0) ? 0 : clampf(l + LEFT_MOTOR_TRIM_PCT * (l > 0 ? 1 : -1), -100, 100);
@@ -266,9 +445,15 @@ void motorForward(float pct) { setMotorSpeeds(pct, pct); }
 void motorPivot(int8_t sign, float pct) { setMotorSpeeds(sign * pct, -sign * pct); }
 void motorStop() { setMotorSpeeds(0, 0); }
 
-void emergencyStop() { estopLatched = true; setMotorSpeeds(0, 0); }
+void emergencyStop() {
+  if (!estopLatched) logLine("ESTOP", "latched");          // logged once per press, not every poll
+  estopLatched = true; setMotorSpeeds(0, 0);
+}
 bool emergencyStopLatched() { return estopLatched; }
-void emergencyStopClear() { estopLatched = false; }
+void emergencyStopClear() {
+  if (estopLatched) logLine("ESTOP", "cleared");
+  estopLatched = false;
+}
 float motorCmdLeft() { return cmdL; }
 float motorCmdRight() { return cmdR; }
 
@@ -285,6 +470,7 @@ uint32_t platformRand() { rngState ^= rngState << 13; rngState ^= rngState >> 17
 
 void platformInit() {
   Serial.begin(SERIAL_BAUD);
+  logInit();                                   // flash log: opened here so every run is recorded
 }
 void platformSetTickHook(void (*fn)()) { tickHook = fn; }
 bool platformResetRequested() { bool r = resetReq; resetReq = false; return r; }
@@ -312,6 +498,15 @@ void platformPoll() {
     int c = Serial.read();
     if (c == 'x' || c == 'X') emergencyStop();
     else if (c == 'r' || c == 'R') resetReq = true;
+    // log commands: only while stopped, because reading/erasing flash takes time and motors must not run then
+    else if (c == 'l' || c == 'L') {
+      if (emergencyStopLatched()) logDumpToSerial();
+      else Serial.println(F("LOG DUMP REFUSED: stop the robot first (send 'x')"));
+    }
+    else if (c == 'K') {
+      if (emergencyStopLatched()) logErase();
+      else Serial.println(F("LOG ERASE REFUSED: stop the robot first (send 'x')"));
+    }
   }
   if (tickHook) tickHook();
 }
@@ -412,14 +607,21 @@ static void publish() {
   }
 }
 
+static char stateChar(WallState s) { return s == WS_WALL ? 'W' : (s == WS_OPEN ? 'O' : 'U'); }
+
 void sensorsReadAll() {
+  float raw[DIR_COUNT];
   for (uint8_t d = 0; d < DIR_COUNT; d++) {
-    if (!SENSOR_CFG[d].installed) continue;
-    pushSample(ch[d], readRawCm((Dir)d));
+    if (!SENSOR_CFG[d].installed) { raw[d] = -9.0f; continue; }     // -9 = not installed
+    raw[d] = readRawCm((Dir)d);
+    pushSample(ch[d], raw[d]);
     delayMs(INTER_SENSOR_DELAY_MS);
   }
   for (uint8_t d = 0; d < DIR_COUNT; d++) classify(d);
   publish();
+  // one line per sweep: raw cm per sensor (F L R B), then state per sensor (W=wall O=open U=unknown)
+  logLine("SENS", "F=%.1f L=%.1f R=%.1f B=%.1f st=%c%c%c%c", raw[DIR_FRONT], raw[DIR_LEFT], raw[DIR_RIGHT], raw[DIR_BACK],
+          stateChar(ch[DIR_FRONT].state), stateChar(ch[DIR_LEFT].state), stateChar(ch[DIR_RIGHT].state), stateChar(ch[DIR_BACK].state));
 }
 
 void sensorsFillWindow() {
