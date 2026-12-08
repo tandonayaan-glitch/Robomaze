@@ -5,7 +5,7 @@
 
 Each is **one self-contained sketch** (no other files needed). In `V2.ino` only one algorithm is active at a time; the other never touches the motors.
 Each file has its own copy of the pin/threshold section ("section: sensor_config") – edit it in the file you use.
-**All pins are dummy placeholders. Nothing has been run on a real robot** (see "What is and is not verified").
+**Pins follow the Rescue Bot wiring list** (ESP32 + two L298N, three HC-SR04, MPU, APDS-9960 and LED strip; see `dev/sensor_config.h`). **Nothing has been run on a real robot** (see "What is and is not verified"). Not yet wired: the e-stop button (placeholder pin), the rear sensor, and ENA/ENB, so the motors run at full speed only.
 
 ## Choosing the algorithm in V2.ino
 
@@ -118,7 +118,7 @@ Pass rules: goal mazes reach `G`; explore runs end `EXPLORATION COMPLETE` with n
 ## What you must provide later (hardware checklist)
 
 * Board + available RAM/flash (sets `MAX_NODES`; V2 graph = 36 bytes/node).
-* Motor driver model and wiring: per motor direction pin(s) + PWM pin, standby/enable pin if any; which wheel direction is "forward"; PWM range and the minimum PWM that moves the robot.
+* Motor driver: ENA/ENB (PWM) pins for both L298N boards, or confirm the enable jumpers stay on (full speed only). Which wheel direction is "forward"; PWM range and the minimum PWM that moves the robot.
 * Ultrasonic modules (model, trig/echo or single-wire?), pins, mounting height/position, beam spread, minimum range. Sensor position relative to the wheel axle (for `OPENING_*` tuning).
 * Rear sensor present or not.
 * MPU: exact chip (6050/6500/9250…), I2C address, axis orientation (which axis is vertical, sign), whether it is soft-mounted. V2 assumes MPU-6050-compatible registers.
@@ -129,7 +129,7 @@ Pass rules: goal mazes reach `G`; explore runs end `EXPLORATION COMPLETE` with n
 
 ## Temporary assumptions (replace when hardware is known)
 
-* Generic dual H-bridge: two direction pins + one PWM pin per motor (`motor_control.cpp`).
+* Two L298N boards, one per side. Each side drives two channels (IN1/IN2 and IN3/IN4) in parallel. No ENA/ENB pins yet, so speed control is off (`motor_control.cpp`, `LEFT_/RIGHT_MOTOR_CHANNELS`).
 * HC-SR04-style trig/echo ultrasonic modules, speed of sound 343 m/s (`sensor_manager.cpp`).
 * MPU-6050-compatible gyro on I2C 0x68, ±250 °/s range, Z axis vertical (`imu_mpu.cpp`).
 * Orthogonal maze (corridors meet at ~90°): V2 snaps heading to multiples of 90°.

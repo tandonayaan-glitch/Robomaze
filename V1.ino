@@ -37,31 +37,44 @@
 enum Dir : uint8_t { DIR_FRONT = 0, DIR_LEFT = 1, DIR_RIGHT = 2, DIR_BACK = 3, DIR_COUNT = 4 };
 enum WallState : uint8_t { WS_UNKNOWN = 0, WS_WALL = 1, WS_OPEN = 2 };
 
-// ----------------------------- DUMMY PINS ------------------------------------
-// Motor driver (TEMPORARY ASSUMPTION: generic dual H-bridge, 2 direction pins + 1 PWM pin per motor)
-static const uint8_t PIN_LEFT_MOTOR_DIR_A  = 4;   // DUMMY
-static const uint8_t PIN_LEFT_MOTOR_DIR_B  = 5;   // DUMMY
-static const uint8_t PIN_LEFT_MOTOR_PWM    = 3;   // DUMMY (must be a PWM-capable pin)
-static const uint8_t PIN_RIGHT_MOTOR_DIR_A = 7;   // DUMMY
-static const uint8_t PIN_RIGHT_MOTOR_DIR_B = 8;   // DUMMY
-static const uint8_t PIN_RIGHT_MOTOR_PWM   = 6;   // DUMMY (must be a PWM-capable pin)
+// ----------------------------- WIRING (Robomaze Rescue Bot) ------------------
+// Motor drivers: two L298N boards. Each board has two channels: channel A = OUT1/OUT2 (IN1/IN2),
+// channel B = OUT3/OUT4 (IN3/IN4). Each side's two motors sit on that board's two channels, so a side
+// is driven as two channels with the same direction.
+// en = PWM pin for the channel's ENA/ENB, or PIN_NONE if the enable jumper is fitted (full speed only).
+// NOTE: the wiring list has NO ENA/ENB pins, so with PIN_NONE the robot cannot slow down: every motor
+// runs at full speed or stops. Wire ENA/ENB to PWM-capable GPIOs and set `en` to get speed control.
+static const uint8_t PIN_NONE = 255;
+struct MotorChannelPins { uint8_t in1, in2, en; };
+static const MotorChannelPins LEFT_MOTOR_CHANNELS[2]  = { { 26, 32, PIN_NONE }, { 33, 25, PIN_NONE } };  // L298N #1
+static const MotorChannelPins RIGHT_MOTOR_CHANNELS[2] = { { 13, 12, PIN_NONE }, { 14, 27, PIN_NONE } };  // L298N #2
 
-// Distance sensors (TEMPORARY ASSUMPTION: 2-wire trigger/echo ultrasonic modules)
-static const uint8_t PIN_FRONT_TRIG = 22;  // DUMMY
-static const uint8_t PIN_FRONT_ECHO = 23;  // DUMMY
-static const uint8_t PIN_LEFT_TRIG  = 24;  // DUMMY
-static const uint8_t PIN_LEFT_ECHO  = 25;  // DUMMY
-static const uint8_t PIN_RIGHT_TRIG = 26;  // DUMMY
-static const uint8_t PIN_RIGHT_ECHO = 27;  // DUMMY
-static const uint8_t PIN_REAR_TRIG  = 28;  // DUMMY (only used if REAR_SENSOR_INSTALLED)
-static const uint8_t PIN_REAR_ECHO  = 29;  // DUMMY
+// Distance sensors: HC-SR04 trigger/echo. ECHO is 5 V and goes through a divider (1k / 2k) to the ESP32.
+static const uint8_t PIN_FRONT_TRIG = 18;
+static const uint8_t PIN_FRONT_ECHO = 23;   // via divider
+static const uint8_t PIN_LEFT_TRIG  = 5;
+static const uint8_t PIN_LEFT_ECHO  = 15;   // via divider
+static const uint8_t PIN_RIGHT_TRIG = 17;   // (replaces the old GPIO 2 assignment)
+static const uint8_t PIN_RIGHT_ECHO = 34;   // via divider; GPIO 34 is input-only, fine for ECHO
+static const uint8_t PIN_REAR_TRIG  = 255;  // NOT WIRED (REAR_SENSOR_INSTALLED is 0)
+static const uint8_t PIN_REAR_ECHO  = 255;  // NOT WIRED
 
-// Manual emergency-stop push button (active LOW, internal pull-up)
-static const uint8_t PIN_ESTOP_BUTTON = 2; // DUMMY
+// Emergency stop button: NOT in the wiring list yet. Placeholder pin, active LOW with pull-up.
+// Until a real button is wired, e-stop is only the serial 'x' command. Fit a hardware kill switch too.
+static const uint8_t PIN_ESTOP_BUTTON = 2;  // PLACEHOLDER - set to the real pin (or leave unwired)
 
-// MPU / IMU (used by V2 only). TEMPORARY ASSUMPTION: MPU-6050-compatible, I2C, address 0x68.
-// I2C pins are the board's default Wire pins - not set here.
-static const uint8_t IMU_I2C_ADDRESS   = 0x68;  // DUMMY / assumption
+// LED strip (data line). Not driven by any code yet.
+static const uint8_t PIN_LED_STRIP = 4;
+
+// I2C bus (ESP32 default Wire pins: SDA = GPIO 21, SCL = GPIO 22). Shared by the IMU and the colour sensor.
+static const uint8_t I2C_SDA_PIN = 21;
+static const uint8_t I2C_SCL_PIN = 22;
+// APDS-9960 colour sensor address (not read by any code yet).
+static const uint8_t APDS9960_I2C_ADDRESS = 0x39;
+
+// MPU / IMU (used by V2 only). Wiring list says MPU-9200/6500; the code's register map is the
+// MPU-6050 one (gyro/accel registers are compatible); WHO_AM_I is not checked. I2C address 0x68.
+static const uint8_t IMU_I2C_ADDRESS   = 0x68;
 static const int8_t  IMU_YAW_AXIS_SIGN = +1;    // +1 or -1: make "turning right (clockwise)" read positive
 // (assumes the chip is mounted flat so its Z axis is vertical; change imu_mpu.cpp if not)
 
@@ -406,23 +419,34 @@ static bool  estopLatched = false;
 static float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
 #if !SIMULATION_MODE
-// The ONLY place that touches motor pins. TEMPORARY driver assumption: DIR_A/DIR_B + PWM per motor.
-static void writeMotorRaw(uint8_t a, uint8_t b, uint8_t pwmPin, float pct, bool reversed) {
-  if (reversed) pct = -pct;
-  if (pct > 0.5f)       { digitalWrite(a, HIGH); digitalWrite(b, LOW); }
-  else if (pct < -0.5f) { digitalWrite(a, LOW);  digitalWrite(b, HIGH); }
-  else                  { digitalWrite(a, LOW);  digitalWrite(b, LOW); analogWrite(pwmPin, 0); return; }
+// The ONLY place that touches motor pins. One L298N channel: IN1/IN2 set direction, ENA/ENB (if
+// wired, en != PIN_NONE) set speed. Without an enable pin the channel runs at full speed or stops.
+static void writeChannel(const MotorChannelPins& c, float pct) {
+  if (pct > 0.5f)       { digitalWrite(c.in1, HIGH); digitalWrite(c.in2, LOW); }
+  else if (pct < -0.5f) { digitalWrite(c.in1, LOW);  digitalWrite(c.in2, HIGH); }
+  else                  { digitalWrite(c.in1, LOW);  digitalWrite(c.in2, LOW); if (c.en != PIN_NONE) analogWrite(c.en, 0); return; }
+  if (c.en == PIN_NONE) return;                       // no speed control: full speed in the chosen direction
   float mag = fabsf(pct) / 100.0f;
   int pwm = MOTOR_MIN_PWM + (int)((PWM_MAX - MOTOR_MIN_PWM) * mag);
-  analogWrite(pwmPin, pwm > PWM_MAX ? PWM_MAX : pwm);
+  analogWrite(c.en, pwm > PWM_MAX ? PWM_MAX : pwm);
+}
+// One side = both of its motors (two channels on the same L298N), driven together.
+static void writeSide(const MotorChannelPins* chans, float pct, bool reversed) {
+  if (reversed) pct = -pct;
+  writeChannel(chans[0], pct);
+  writeChannel(chans[1], pct);
 }
 #endif
 
 void motorsInit() {
 #if !SIMULATION_MODE
-  uint8_t pins[] = { PIN_LEFT_MOTOR_DIR_A, PIN_LEFT_MOTOR_DIR_B, PIN_LEFT_MOTOR_PWM,
-                     PIN_RIGHT_MOTOR_DIR_A, PIN_RIGHT_MOTOR_DIR_B, PIN_RIGHT_MOTOR_PWM };
-  for (uint8_t i = 0; i < 6; i++) { pinMode(pins[i], OUTPUT); digitalWrite(pins[i], LOW); }
+  const MotorChannelPins* sides[2] = { LEFT_MOTOR_CHANNELS, RIGHT_MOTOR_CHANNELS };
+  for (uint8_t s = 0; s < 2; s++) for (uint8_t i = 0; i < 2; i++) {
+    const MotorChannelPins& c = sides[s][i];
+    pinMode(c.in1, OUTPUT); digitalWrite(c.in1, LOW);
+    pinMode(c.in2, OUTPUT); digitalWrite(c.in2, LOW);
+    if (c.en != PIN_NONE) { pinMode(c.en, OUTPUT); digitalWrite(c.en, LOW); }
+  }
   pinMode(PIN_ESTOP_BUTTON, INPUT_PULLUP);
 #endif
   cmdL = cmdR = 0;
@@ -436,8 +460,8 @@ void setMotorSpeeds(float l, float r) {
 #if !SIMULATION_MODE
   float tl = (l == 0) ? 0 : clampf(l + LEFT_MOTOR_TRIM_PCT * (l > 0 ? 1 : -1), -100, 100);
   float tr = (r == 0) ? 0 : clampf(r + RIGHT_MOTOR_TRIM_PCT * (r > 0 ? 1 : -1), -100, 100);
-  writeMotorRaw(PIN_LEFT_MOTOR_DIR_A, PIN_LEFT_MOTOR_DIR_B, PIN_LEFT_MOTOR_PWM, tl, LEFT_MOTOR_REVERSED);
-  writeMotorRaw(PIN_RIGHT_MOTOR_DIR_A, PIN_RIGHT_MOTOR_DIR_B, PIN_RIGHT_MOTOR_PWM, tr, RIGHT_MOTOR_REVERSED);
+  writeSide(LEFT_MOTOR_CHANNELS, tl, LEFT_MOTOR_REVERSED);
+  writeSide(RIGHT_MOTOR_CHANNELS, tr, RIGHT_MOTOR_REVERSED);
 #endif
 }
 
