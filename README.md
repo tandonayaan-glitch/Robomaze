@@ -12,6 +12,17 @@ Each file has its own copy of the pin/threshold section ("section: sensor_config
 * Compile time: `#define NAV_ALGORITHM 2` (smart, default) or `1` (original) in the sensor_config section.
 * Run time (Serial Monitor 115200): send `x` (emergency stop), then `1` or `2`. A switch is refused while the robot is running.
 
+## Hardware check (run this first)
+
+`dev/hardware_test/hardware_test.ino` is a standalone sketch that checks each part of the wiring with the real pins, without the navigation code. Open it in the Arduino IDE and run it on the ESP32:
+
+1. I2C: the MPU (0x68) and APDS-9960 (0x39) answer; the MPU identifies as a known chip; the APDS-9960 ID is 0xAB.
+2. Gyro: reads near 0 dps while still.
+3. Ultrasonics: each sensor returns valid distances (hold an object 10–40 cm away).
+4. Motors: **lift the robot so the wheels are off the ground first.** Each channel and each side runs forward then reverse for 1 s. Send `x` to stop.
+
+Then it prints live distances. The sketch does not run the maze. Results print as PASS/FAIL in the Serial Monitor at 115200.
+
 ## Use on the robot (Arduino IDE)
 
 1. Open `V1.ino` **or** `V2.ino`. The IDE asks to move it into a folder of the same name – accept (IDE rule, not ours).

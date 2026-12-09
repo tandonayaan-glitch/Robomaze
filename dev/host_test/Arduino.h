@@ -11,6 +11,8 @@ typedef uint8_t byte;
 #define OUTPUT 1
 #define INPUT_PULLUP 2
 #define LOW 0
+#define HEX 16
+#define DEC 10
 #define HIGH 1
 class __FlashStringHelper;
 #define F(x) (reinterpret_cast<const __FlashStringHelper*>(x))
@@ -39,5 +41,7 @@ struct SerialShim {
   template <class T> void println(T v) { print(v); if (enabled) putchar('\n'); }
   void println(double v, int d) { print(v, d); if (enabled) putchar('\n'); }
   void println() { if (enabled) putchar('\n'); }
+  void print(int v, int base) { if (enabled) { if (base == 16) printf("%x", v); else printf("%d", v); } }
+  void println(int v, int base) { print(v, base); if (enabled) putchar('\n'); }
 };
 extern SerialShim Serial;
