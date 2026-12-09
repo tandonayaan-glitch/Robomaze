@@ -66,9 +66,6 @@ static const uint8_t PIN_REAR_ECHO  = 255;  // NOT WIRED
 // Until a real button is wired, e-stop is only the serial 'x' command. Fit a hardware kill switch too.
 static const uint8_t PIN_ESTOP_BUTTON = 2;  // PLACEHOLDER - set to the real pin (or leave unwired)
 
-// LED strip (data line). Not driven by any code yet.
-static const uint8_t PIN_LED_STRIP = 4;
-
 // I2C bus (ESP32 default Wire pins: SDA = GPIO 21, SCL = GPIO 22). Shared by the IMU and the colour sensor.
 static const uint8_t I2C_SDA_PIN = 21;
 static const uint8_t I2C_SCL_PIN = 22;

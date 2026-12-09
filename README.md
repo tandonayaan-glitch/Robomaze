@@ -5,7 +5,7 @@
 
 Each is **one self-contained sketch** (no other files needed). In `V2.ino` only one algorithm is active at a time; the other never touches the motors.
 Each file has its own copy of the pin/threshold section ("section: sensor_config") – edit it in the file you use.
-**Pins follow the Rescue Bot wiring list** (ESP32 + two L298N, three HC-SR04, MPU, APDS-9960 and LED strip; see `dev/sensor_config.h`). **Nothing has been run on a real robot** (see "What is and is not verified"). Not yet wired: the e-stop button (placeholder pin), the rear sensor, and ENA/ENB, so the motors run at full speed only.
+**Pins follow the Rescue Bot wiring list** (ESP32 + two L298N, three HC-SR04, MPU and APDS-9960; see `dev/sensor_config.h`). **Nothing has been run on a real robot** (see "What is and is not verified"). Not yet wired: the e-stop button (placeholder pin), the rear sensor, and ENA/ENB, so the motors run at full speed only.
 
 ## Choosing the algorithm in V2.ino
 
