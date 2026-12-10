@@ -228,8 +228,8 @@ void loop() {
   snprintf(rowText[4], LINE_CHARS + 1, "%s", b);
   snprintf(rowText[5], LINE_CHARS + 1, "live - full log on Serial");
   rowsReady = 1;
-  // screen: redraw the fixed dashboard once a second
-  if (rowsReady && millis() - lastScreen >= 1000) {
+  // screen: redraw the fixed dashboard every 5 seconds
+  if (rowsReady && millis() - lastScreen >= 5000) {
     lastScreen = millis();
     const char* rows[6] = { rowText[0], rowText[1], rowText[2], rowText[3], rowText[4], rowText[5] };
     drawDashboard(rows);
