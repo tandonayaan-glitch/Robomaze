@@ -7,7 +7,7 @@
 // Keep this much flash free for the filesystem itself, never give it to the log.
 static const uint32_t RESERVE_BYTES   = 16384;
 static const uint32_t FLUSH_EVERY_MS  = 1000;     // at most ~1 s of data can be lost on power loss
-static const size_t   LINE_MAX        = 200;
+static const size_t   LOG_LINE_MAX        = 200;
 static const size_t   CHUNK_BYTES     = 128;
 
 static bool     enabled = false;
@@ -98,7 +98,7 @@ void logInit() {
 
 void logLine(const char* tag, const char* fmt, ...) {
   if (!enabled && !lineHook) return;
-  char line[LINE_MAX];
+  char line[LOG_LINE_MAX];
   int n = snprintf(line, sizeof line, "%lu %s ", (unsigned long)nowMs(), tag);
   if (n < 0) return;
   if ((size_t)n >= sizeof line) n = sizeof line - 1;
@@ -109,7 +109,7 @@ void logLine(const char* tag, const char* fmt, ...) {
   size_t textLen = m < 0 ? 0 : ((size_t)m < avail ? (size_t)m : avail);
   size_t len = (size_t)n + textLen;
   if (lineHook) {                              // the text part only, without timestamp and newline
-    char text[LINE_MAX];
+    char text[LOG_LINE_MAX];
     memcpy(text, line + n, textLen); text[textLen] = 0;
     lineHook(text);
   }
