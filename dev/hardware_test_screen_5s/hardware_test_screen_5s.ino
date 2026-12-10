@@ -96,6 +96,36 @@ static bool i2cWrite(uint8_t addr, uint8_t reg, uint8_t val) {
   return Wire.endTransmission() == 0;
 }
 
+// ----------------------------- angle and colour ------------------------------
+static float gyroBias = 0;        // gyro Z offset measured while still (set in testMPU)
+static float yawDeg = 0;          // integrated gyro Z since boot (drifts slowly)
+
+// Starts the APDS-9960 colour engine (power on, colour enable, integration time, gain x4).
+static void apdsStart() {
+  i2cWrite(APDS_ADDR, 0x80, 0x01); delay(10);     // ENABLE: power on
+  i2cWrite(APDS_ADDR, 0x80, 0x03);                // ENABLE: power on + colour/ALS enable
+  i2cWrite(APDS_ADDR, 0x81, 0xDB);                // ATIME: about 100 ms integration
+  i2cWrite(APDS_ADDR, 0x8F, 0x01);                // CONTROL: gain x4
+}
+// Raw colour counts: clear, red, green, blue (16-bit each).
+static bool apdsColour(uint16_t& c, uint16_t& r, uint16_t& g, uint16_t& b) {
+  uint8_t d[8];
+  if (!i2cRead(APDS_ADDR, 0x94, d, 8)) return false;
+  c = d[0] | (d[1] << 8); r = d[2] | (d[3] << 8); g = d[4] | (d[5] << 8); b = d[6] | (d[7] << 8);
+  return true;
+}
+// Pitch and roll in degrees from the accelerometer (absolute, but noisy while moving).
+static bool mpuTilt(float& pitch, float& roll) {
+  uint8_t a[6];
+  if (!i2cRead(MPU_ADDR, 0x3B, a, 6)) return false;
+  float ax = (int16_t)((a[0] << 8) | a[1]) / 16384.0f;
+  float ay = (int16_t)((a[2] << 8) | a[3]) / 16384.0f;
+  float az = (int16_t)((a[4] << 8) | a[5]) / 16384.0f;
+  pitch = atan2f(ax, sqrtf(ay * ay + az * az)) * 180.0f / 3.14159265f;
+  roll  = atan2f(ay, az) * 180.0f / 3.14159265f;
+  return true;
+}
+
 // ----------------------------- tests -----------------------------------------
 static void testI2C() {
   say("== I2C bus (SDA 21, SCL 22) ==");
@@ -123,6 +153,7 @@ static void testMPU() {
     delay(10);
   }
   float dps = n ? (sum / (float)n) / 131.0f : 0;
+  gyroBias = dps;
   snprintf(b, sizeof b, "gyro Z still = %.2f dps (%d/50 reads)", (double)dps, n);
   say(b);
   check(n == 50 && fabsf(dps) < 5.0f, "gyro reads, near 0 while still");
@@ -179,6 +210,7 @@ void setup() {
   testI2C();
   testMPU();
   testAPDS();
+  apdsStart();
   testSonars();
   char b[LINE_CHARS * 3 + 1];
   snprintf(b, sizeof b, "RESULT: %d check(s) failed", failures);
@@ -211,22 +243,35 @@ void loop() {
     Serial.println(b);
     snprintf(rowText[k], LINE_CHARS + 1, "%s", b);
   }
-  // MPU: gyro Z and whether the chip still answers
+  // MPU: tilt angles and yaw (yaw = integrated gyro Z, starts at 0 at boot)
+  static unsigned long prevMs = 0;
+  float dt = prevMs ? (millis() - prevMs) / 1000.0f : 0; prevMs = millis();
   uint8_t g[2];
-  if (i2cRead(MPU_ADDR, 0x47, g, 2)) {
-    float dps = (int16_t)((g[0] << 8) | g[1]) / 131.0f;
-    snprintf(b, sizeof b, "MPU gyroZ %7.2f dps", (double)dps);
+  float pitch = 0, roll = 0;
+  if (i2cRead(MPU_ADDR, 0x47, g, 2) && mpuTilt(pitch, roll)) {
+    float dps = (int16_t)((g[0] << 8) | g[1]) / 131.0f - gyroBias;
+    yawDeg += dps * dt;
+    snprintf(b, sizeof b, "MPU pitch %6.1f roll %6.1f yaw %6.1f", (double)pitch, (double)roll, (double)yawDeg);
+    snprintf(rowText[3], LINE_CHARS + 1, "P%5.1f R%5.1f Y%5.1f", (double)pitch, (double)roll, (double)yawDeg);
   } else {
     snprintf(b, sizeof b, "MPU NOT ANSWERING");
+    snprintf(rowText[3], LINE_CHARS + 1, "MPU NOT ANSWERING");
   }
   Serial.println(b);
-  snprintf(rowText[3], LINE_CHARS + 1, "%s", b);
-  // APDS: presence and ID
+  // APDS: colour counts when the chip answers with its ID; otherwise why not
   uint8_t id = 0;
-  if (i2cRead(APDS_ADDR, 0x92, &id, 1)) snprintf(b, sizeof b, "APDS ID 0x%02X %s", (unsigned)id, id == 0xAB ? "OK" : "WRONG");
-  else                                  snprintf(b, sizeof b, "APDS NOT ANSWERING");
+  uint16_t c, r, gg, bb;
+  if (i2cRead(APDS_ADDR, 0x92, &id, 1) && id == 0xAB && apdsColour(c, r, gg, bb)) {
+    snprintf(b, sizeof b, "APDS R %u G %u B %u clear %u", (unsigned)r, (unsigned)gg, (unsigned)bb, (unsigned)c);
+    snprintf(rowText[4], LINE_CHARS + 1, "R%5u G%5u B%5u", (unsigned)r, (unsigned)gg, (unsigned)bb);
+  } else if (i2cRead(APDS_ADDR, 0x92, &id, 1)) {
+    snprintf(b, sizeof b, "APDS ID 0x%02X WRONG (not an APDS-9960)", (unsigned)id);
+    snprintf(rowText[4], LINE_CHARS + 1, "APDS ID 0x%02X WRONG", (unsigned)id);
+  } else {
+    snprintf(b, sizeof b, "APDS NOT ANSWERING");
+    snprintf(rowText[4], LINE_CHARS + 1, "APDS NOT ANSWERING");
+  }
   Serial.println(b);
-  snprintf(rowText[4], LINE_CHARS + 1, "%s", b);
   snprintf(rowText[5], LINE_CHARS + 1, "live - full log on Serial");
   // screen: redraw only when something on it changed
   if (!drawnOnce || memcmp(rowText, lastRows, sizeof rowText) != 0) {
