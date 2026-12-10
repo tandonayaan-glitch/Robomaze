@@ -9,6 +9,9 @@
 #include <stdio.h>
 #if !SIMULATION_MODE
 #include <Wire.h>
+#include <U8g2lib.h>                       // install "U8g2" in the Arduino Library Manager
+// 1.3" 128x64 SH1106. U8g2 handles the SH1106 column offset; the address is 7-bit 0x3C (U8g2 wants 0x78).
+static U8G2_SH1106_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE);
 #endif
 
 static const uint8_t  COLS   = 128;
@@ -93,50 +96,18 @@ static void renderPage(char lines[][CHARS + 1]) {
 static void drawPage() {
   char lines[8][CHARS + 1];
   renderPage(lines);
-  for (uint8_t r = 0; r < ROWS; r++) drawLine(r, lines[r]);
+#if SIMULATION_MODE
+  for (uint8_t r = 0; r < ROWS; r++) drawLine(r, lines[r]);      // PC layout test reads the frame buffer
+#else
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_6x10_tf);                                // 6x10 font: 21 characters per line
+  for (uint8_t r = 0; r < 4 && r < 8; r++) u8g2.drawStr(0, 12 + r * 14, lines[r]);   // 4 lines, 14 px apart
+  u8g2.sendBuffer();
+#endif
 }
 
-// ============================================================ OLED I2C (hardware only)
+// ============================================================ OLED I2C (hardware only, via U8g2)
 #if !SIMULATION_MODE
-static const uint8_t OLED_CONTROL_CMD  = 0x00;
-static const uint8_t OLED_CONTROL_DATA = 0x40;
-static const uint8_t OLED_COL_OFFSET   = DISPLAY_SH1106 ? 2 : 0;   // SH1106 has 132 columns, the image starts at 2
-
-static bool oledCmd(uint8_t c) {
-  Wire.beginTransmission(DISPLAY_I2C_ADDRESS); Wire.write(OLED_CONTROL_CMD); Wire.write(c);
-  return Wire.endTransmission() == 0;
-}
-static bool oledInitChip() {
-  static const uint8_t init[] = {
-    0xAE,                                   // display off
-    0xD5, 0x80,                             // clock divide
-    0xA8, (uint8_t)(DISPLAY_HEIGHT - 1),    // multiplex ratio
-    0xD3, 0x00,                             // display offset
-    0x40,                                   // start line 0
-    0x8D, 0x14,                             // charge pump on (SSD1306)
-    0xA1, 0xC8,                             // segment / COM scan direction
-    0xDA, (uint8_t)(DISPLAY_HEIGHT == 64 ? 0x12 : 0x02),   // COM pins
-    0x81, 0xCF,                             // contrast
-    0xD9, 0xF1,                             // pre-charge
-    0xDB, 0x40,                             // VCOMH
-    0xA4, 0xA6,                             // follow RAM, normal (not inverted)
-    0xAF                                    // display on
-  };
-  for (uint8_t i = 0; i < sizeof init; i++) if (!oledCmd(init[i])) return false;
-  return true;
-}
-static void oledPush() {
-  for (uint8_t p = 0; p < ROWS; p++) {
-    oledCmd((uint8_t)(0xB0 | p));                                   // page address
-    oledCmd((uint8_t)(0x00 | (OLED_COL_OFFSET & 0x0F)));            // column low
-    oledCmd((uint8_t)(0x10 | (OLED_COL_OFFSET >> 4)));              // column high
-    for (uint8_t x = 0; x < COLS; x += 16) {
-      Wire.beginTransmission(DISPLAY_I2C_ADDRESS); Wire.write(OLED_CONTROL_DATA);
-      for (uint8_t i = 0; i < 16; i++) Wire.write(fb[p * COLS + x + i]);
-      Wire.endTransmission();
-    }
-  }
-}
 static bool i2cHas(uint8_t addr) { Wire.beginTransmission(addr); return Wire.endTransmission() == 0; }
 static bool i2cRead1(uint8_t addr, uint8_t reg, uint8_t* out) {
   Wire.beginTransmission(addr); Wire.write(reg);
@@ -151,10 +122,12 @@ static bool i2cRead1(uint8_t addr, uint8_t reg, uint8_t* out) {
 void displayInit() {
 #if !SIMULATION_MODE
   Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
-  mpuPresent  = i2cRead1(IMU_I2C_ADDRESS, 0x75, &mpuWho);            // WHO_AM_I
+  mpuPresent  = i2cRead1(IMU_I2C_ADDRESS, 0x75, &mpuWho);             // WHO_AM_I
   apdsPresent = i2cHas(APDS9960_I2C_ADDRESS);
-  if (apdsPresent) i2cRead1(APDS9960_I2C_ADDRESS, 0x92, &apdsId);     // APDS ID register
-  hardwareOk = oledInitChip();
+  if (apdsPresent) i2cRead1(APDS9960_I2C_ADDRESS, 0x92, &apdsId);      // APDS ID register
+  u8g2.setI2CAddress((uint8_t)(DISPLAY_I2C_ADDRESS << 1));             // U8g2 takes the 8-bit address
+  u8g2.begin();
+  hardwareOk = i2cHas(DISPLAY_I2C_ADDRESS);
 #endif
   memset(fb, 0, sizeof fb);
   logCount = 0;
@@ -168,10 +141,10 @@ void displayService() {
   if (now - lastDraw >= REFRESH_MS) dirty = true;
   if (!dirty) return;
   dirty = false; lastDraw = now;
-  drawPage();
 #if !SIMULATION_MODE
-  if (hardwareOk) oledPush();
+  if (!hardwareOk) return;
 #endif
+  drawPage();
 }
 
 void displayPushLog(const char* text) {

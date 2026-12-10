@@ -14,7 +14,11 @@ Each file has its own copy of the pin/threshold section ("section: sensor_config
 
 ## OLED status screen (V2)
 
-`dev/display.cpp` drives a 4-pin I2C OLED (0.91" 128×32, SSD1306, address 0x3C) on the same I2C bus as the MPU and APDS-9960 (GPIO 21 SDA, GPIO 22 SCL). It cycles through five pages every 3 s:
+`dev/display.cpp` drives a 1.3" 128×64 monochrome OLED (SH1106 controller, I2C address 0x3C, silkscreen `RGL 1.3" v2.2`). It is wired to ESP32 GPIO 21 (SDA) and GPIO 22 (SCL), on the same bus as the MPU and APDS-9960. VCC goes to the 5 V (VIN) pin; the board's own regulator makes 3.3 V for the logic.
+
+It needs the **U8g2** library: in the Arduino IDE, open Tools > Manage Libraries, search "U8g2", and install it. The screen uses `U8G2_SH1106_128X64_NONAME_F_HW_I2C`. Using an SSD1306 driver on this panel shifts the picture by 2 pixels.
+
+It cycles through five pages every 3 s:
 
 | Page | Shows |
 |---|---|
@@ -24,7 +28,7 @@ Each file has its own copy of the pin/threshold section ("section: sensor_config
 | NAV | algorithm, current state, map size and outcome |
 | LOG | the newest log lines (the same text the flash log records) |
 
-Settings are in `dev/display.h`: `DISPLAY_HEIGHT` (32 or 64), `DISPLAY_I2C_ADDRESS` (0x3C or 0x3D), and `DISPLAY_SH1106` (1 for 1.3" modules). The 32-pixel screen shows 4 text rows, so it cannot show every log line at once; the flash log holds all of them.
+Settings are in `dev/display.h`: `DISPLAY_HEIGHT` (64 for this panel) and `DISPLAY_I2C_ADDRESS` (0x3C). The screen shows four lines at once, so it cannot show every log line; the flash log holds all of them.
 
 Layout check on the PC: `dev/host_test/build_display_test.sh` prints each page as text. The OLED has not been run on the robot yet.
 
