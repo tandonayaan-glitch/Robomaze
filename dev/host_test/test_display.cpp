@@ -13,7 +13,7 @@ unsigned long micros() { return nowUs(); }
 static void showFrame() {
   for (uint8_t r = 0; r < DISPLAY_HEIGHT / 8; r++) {
     for (uint8_t y = 0; y < 8; y++) {
-      for (uint8_t x = 0; x < COLS; x++) putchar((fb[r * COLS + x] >> y) & 1 ? '#' : '.');
+      for (uint8_t x = 0; x < DSP_COLS; x++) putchar((fb[r * DSP_COLS + x] >> y) & 1 ? '#' : '.');
       putchar('\n');
     }
   }
@@ -24,7 +24,7 @@ int main() {
   platformInit();                         // opens robot_log.txt (PC) as on the robot
   navInit(2);                             // also starts the display and connects the log hook
   while (nowMs() < 4000) navStep();       // a few seconds of simulated driving: fills sensors, map, log
-  for (uint8_t p = 0; p < PAGES; p++) {
+  for (uint8_t p = 0; p < DSP_PAGES; p++) {
     page = p; dirty = true;
     drawPage();
     printf("--- page %d ---\n", p);
