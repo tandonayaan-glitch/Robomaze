@@ -186,17 +186,29 @@ void setup() {
   say("Live data every 0.5 s:");
 }
 
+// Live view: a fixed six-row dashboard, redrawn once a second. Values change in place, nothing scrolls.
+static void drawDashboard(const char* rows[6]) {
+  if (!screenOk) return;
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_6x10_tf);
+  for (uint8_t i = 0; i < 6; i++) u8g2.drawStr(0, 9 + i * 10, rows[i]);
+  u8g2.sendBuffer();
+}
+
 void loop() {
-  static unsigned long last = 0;
-  if (millis() - last < 500) return;
-  last = millis();
+  static unsigned long lastSerial = 0, lastScreen = 0;
+  static char rowText[6][LINE_CHARS + 1];
+  static uint8_t rowsReady = 0;
+  if (millis() - lastSerial < 500) return;          // Serial: every line, every 0.5 s
+  lastSerial = millis();
   char b[LINE_CHARS * 3 + 1];
-  // ultrasonics: one line each
+  // ultrasonics
   for (uint8_t k = 0; k < 3; k++) {
     float cm = readSonarCm(SONARS[k]);
     if (cm < 0) snprintf(b, sizeof b, "%-5s   no echo", SONARS[k].name);
     else        snprintf(b, sizeof b, "%-5s %6.1f cm", SONARS[k].name, (double)cm);
-    say(b);
+    Serial.println(b);
+    snprintf(rowText[k], LINE_CHARS + 1, "%s", b);
   }
   // MPU: gyro Z and whether the chip still answers
   uint8_t g[2];
@@ -206,10 +218,20 @@ void loop() {
   } else {
     snprintf(b, sizeof b, "MPU NOT ANSWERING");
   }
-  say(b);
+  Serial.println(b);
+  snprintf(rowText[3], LINE_CHARS + 1, "%s", b);
   // APDS: presence and ID
   uint8_t id = 0;
   if (i2cRead(APDS_ADDR, 0x92, &id, 1)) snprintf(b, sizeof b, "APDS ID 0x%02X %s", (unsigned)id, id == 0xAB ? "OK" : "WRONG");
   else                                  snprintf(b, sizeof b, "APDS NOT ANSWERING");
-  say(b);
+  Serial.println(b);
+  snprintf(rowText[4], LINE_CHARS + 1, "%s", b);
+  snprintf(rowText[5], LINE_CHARS + 1, "live - full log on Serial");
+  rowsReady = 1;
+  // screen: redraw the fixed dashboard once a second
+  if (rowsReady && millis() - lastScreen >= 1000) {
+    lastScreen = millis();
+    const char* rows[6] = { rowText[0], rowText[1], rowText[2], rowText[3], rowText[4], rowText[5] };
+    drawDashboard(rows);
+  }
 }
