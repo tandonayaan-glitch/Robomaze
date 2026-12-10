@@ -126,6 +126,22 @@ static bool mpuTilt(float& pitch, float& roll) {
   return true;
 }
 
+// Names a colour from the raw counts. Rough rules: judge by which channel dominates.
+// The DARK level and the shares are guesses; tune them with real coloured objects.
+static const char* colourName(uint16_t c, uint16_t r, uint16_t g, uint16_t b) {
+  uint32_t sum = (uint32_t)r + g + b;
+  if (c < 40 || sum < 120) return "DARK";
+  uint32_t pr = r * 100 / sum, pg = g * 100 / sum, pb = b * 100 / sum;
+  uint32_t mx = pr > pg ? pr : pg; if (pb > mx) mx = pb;
+  if (mx < 40)                   return "WHITE/GREY";
+  if (pr >= 40 && pg >= 40 && pb < 25) return "YELLOW";
+  if (pg >= 40 && pb >= 40 && pr < 25) return "CYAN";
+  if (pr >= 40 && pb >= 40 && pg < 25) return "MAGENTA";
+  if (mx == pr) return "RED";
+  if (mx == pg) return "GREEN";
+  return "BLUE";
+}
+
 // ----------------------------- tests -----------------------------------------
 static void testI2C() {
   say("== I2C bus (SDA 21, SCL 22) ==");
@@ -251,28 +267,29 @@ void loop() {
   if (i2cRead(MPU_ADDR, 0x47, g, 2) && mpuTilt(pitch, roll)) {
     float dps = (int16_t)((g[0] << 8) | g[1]) / 131.0f - gyroBias;
     yawDeg += dps * dt;
-    snprintf(b, sizeof b, "MPU pitch %6.1f roll %6.1f yaw %6.1f", (double)pitch, (double)roll, (double)yawDeg);
+    snprintf(b, sizeof b, "MPU angle pitch %6.1f roll %6.1f yaw %6.1f", (double)pitch, (double)roll, (double)yawDeg);
     snprintf(rowText[3], LINE_CHARS + 1, "P%5.1f R%5.1f Y%5.1f", (double)pitch, (double)roll, (double)yawDeg);
   } else {
-    snprintf(b, sizeof b, "MPU NOT ANSWERING");
-    snprintf(rowText[3], LINE_CHARS + 1, "MPU NOT ANSWERING");
+    snprintf(b, sizeof b, "MPU NOT DETECTED");
+    snprintf(rowText[3], LINE_CHARS + 1, "MPU NOT DETECTED");
   }
   Serial.println(b);
-  // APDS: colour counts when the chip answers with its ID; otherwise why not
+  // APDS: colour name when the chip answers with ID 0xAB; otherwise NOT DETECTED
   uint8_t id = 0;
   uint16_t c, r, gg, bb;
-  if (i2cRead(APDS_ADDR, 0x92, &id, 1) && id == 0xAB && apdsColour(c, r, gg, bb)) {
-    snprintf(b, sizeof b, "APDS R %u G %u B %u clear %u", (unsigned)r, (unsigned)gg, (unsigned)bb, (unsigned)c);
-    snprintf(rowText[4], LINE_CHARS + 1, "R%5u G%5u B%5u", (unsigned)r, (unsigned)gg, (unsigned)bb);
-  } else if (i2cRead(APDS_ADDR, 0x92, &id, 1)) {
-    snprintf(b, sizeof b, "APDS ID 0x%02X WRONG (not an APDS-9960)", (unsigned)id);
-    snprintf(rowText[4], LINE_CHARS + 1, "APDS ID 0x%02X WRONG", (unsigned)id);
+  bool idRead = i2cRead(APDS_ADDR, 0x92, &id, 1);
+  if (idRead && id == 0xAB && apdsColour(c, r, gg, bb)) {
+    const char* name = colourName(c, r, gg, bb);
+    snprintf(b, sizeof b, "APDS colour %s  R %u G %u B %u clear %u", name, (unsigned)r, (unsigned)gg, (unsigned)bb, (unsigned)c);
+    snprintf(rowText[4], LINE_CHARS + 1, "APDS: %s", name);
+    snprintf(rowText[5], LINE_CHARS + 1, "R%5u G%5u B%5u", (unsigned)r, (unsigned)gg, (unsigned)bb);
   } else {
-    snprintf(b, sizeof b, "APDS NOT ANSWERING");
-    snprintf(rowText[4], LINE_CHARS + 1, "APDS NOT ANSWERING");
+    if (idRead) snprintf(b, sizeof b, "APDS NOT DETECTED (ID 0x%02X, expected 0xAB)", (unsigned)id);
+    else        snprintf(b, sizeof b, "APDS NOT DETECTED (no answer)");
+    snprintf(rowText[4], LINE_CHARS + 1, "APDS NOT DETECTED");
+    snprintf(rowText[5], LINE_CHARS + 1, idRead ? "wrong chip at 0x39" : "check wiring / power");
   }
   Serial.println(b);
-  snprintf(rowText[5], LINE_CHARS + 1, "live - full log on Serial");
   // screen: redraw only when something on it changed
   if (!drawnOnce || memcmp(rowText, lastRows, sizeof rowText) != 0) {
     memcpy(lastRows, rowText, sizeof rowText);
