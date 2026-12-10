@@ -4,3 +4,4 @@ host_test/run_sim_v2
 host_test/test_matching
 dev/host_test/robot_log*.txt
 *.o
+host_test/test_display

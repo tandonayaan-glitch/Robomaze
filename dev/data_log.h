@@ -20,6 +20,7 @@
 #endif
 
 void logInit();                                          // called from platformInit()
+void logSetLineHook(void (*fn)(const char*));           // every line is also passed here (V2: the OLED)
 bool logEnabled();
 void logLine(const char* tag, const char* fmt, ...);     // one line: "<ms> <TAG> <formatted text>"
 void logFlush();                                         // push buffered bytes to flash

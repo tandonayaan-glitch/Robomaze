@@ -15,6 +15,7 @@ static bool     fullReported = false;
 static uint32_t budget = 0;            // bytes the log may still write (host: effectively unlimited)
 static uint32_t written = 0;           // bytes written this run
 static uint32_t lastFlushMs = 0;
+static void (*lineHook)(const char*) = 0;
 
 // ============================================================ storage backends
 #if defined(HOST_BUILD)
@@ -80,6 +81,7 @@ static const bool TRUNCATE_ON_BOOT = false;
 
 // ============================================================ public API
 bool logEnabled() { return enabled; }
+void logSetLineHook(void (*fn)(const char*)) { lineHook = fn; }
 uint32_t logBytesWritten() { return written; }
 
 void logInit() {
@@ -95,7 +97,7 @@ void logInit() {
 }
 
 void logLine(const char* tag, const char* fmt, ...) {
-  if (!enabled) return;
+  if (!enabled && !lineHook) return;
   char line[LINE_MAX];
   int n = snprintf(line, sizeof line, "%lu %s ", (unsigned long)nowMs(), tag);
   if (n < 0) return;
@@ -106,6 +108,11 @@ void logLine(const char* tag, const char* fmt, ...) {
   size_t avail = sizeof line - n - 1;                       // room for text before the newline
   size_t textLen = m < 0 ? 0 : ((size_t)m < avail ? (size_t)m : avail);
   size_t len = (size_t)n + textLen;
+  if (lineHook) {                              // the text part only, without timestamp and newline
+    char text[LINE_MAX];
+    memcpy(text, line + n, textLen); text[textLen] = 0;
+    lineHook(text);
+  }
   line[len++] = '\n';
 
   if (len > budget) {                          // out of space: say so once, then drop lines

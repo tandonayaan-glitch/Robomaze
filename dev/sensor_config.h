@@ -47,8 +47,8 @@ static const uint8_t PIN_FRONT_TRIG = 18;
 static const uint8_t PIN_FRONT_ECHO = 23;   // via divider
 static const uint8_t PIN_LEFT_TRIG  = 5;
 static const uint8_t PIN_LEFT_ECHO  = 15;   // via divider
-static const uint8_t PIN_RIGHT_TRIG = 17;   // (replaces the old GPIO 2 assignment)
-static const uint8_t PIN_RIGHT_ECHO = 34;   // via divider; GPIO 34 is input-only, fine for ECHO
+static const uint8_t PIN_RIGHT_TRIG = 19;   // right HC-SR04 TRIG
+static const uint8_t PIN_RIGHT_ECHO = 35;   // via divider; GPIO 35 is input-only, fine for ECHO
 static const uint8_t PIN_REAR_TRIG  = 255;  // NOT WIRED (REAR_SENSOR_INSTALLED is 0)
 static const uint8_t PIN_REAR_ECHO  = 255;  // NOT WIRED
 

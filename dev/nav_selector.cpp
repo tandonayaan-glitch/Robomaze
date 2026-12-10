@@ -4,11 +4,18 @@
 #include "motor_control.h"
 #include "platform.h"
 #include "data_log.h"
+#include "display.h"
 
 // Exactly one algorithm is active. The inactive one is halted and is never stepped.
 static uint8_t active = 1;
 
 void navInit(uint8_t algo) {
+  static bool displayStarted = false;
+  if (!displayStarted) {                       // once: OLED status screen, and the log feeds it
+    displayStarted = true;
+    displayInit();
+    logSetLineHook(displayPushLog);
+  }
   platformSetTickHook(0);
   motorStop();
   active = (algo == 2) ? 2 : 1;
@@ -28,6 +35,7 @@ bool navSwitch(uint8_t algo) {
 }
 
 void navStep() {
+  displayService();                            // throttled: redraws the status page only now and then
   uint8_t req = platformAlgoRequested();
   if (req) navSwitch(req);
   if (active == 1) origStep(); else smartStep();

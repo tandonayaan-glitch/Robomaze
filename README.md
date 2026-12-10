@@ -12,6 +12,22 @@ Each file has its own copy of the pin/threshold section ("section: sensor_config
 * Compile time: `#define NAV_ALGORITHM 2` (smart, default) or `1` (original) in the sensor_config section.
 * Run time (Serial Monitor 115200): send `x` (emergency stop), then `1` or `2`. A switch is refused while the robot is running.
 
+## OLED status screen (V2)
+
+`dev/display.cpp` drives a 4-pin I2C OLED (0.91" 128×32, SSD1306, address 0x3C) on the same I2C bus as the MPU and APDS-9960 (GPIO 21 SDA, GPIO 22 SCL). It cycles through five pages every 3 s:
+
+| Page | Shows |
+|---|---|
+| SONAR | front, left, right distance in cm and WALL/OPEN state |
+| IMU | MPU found and WHO_AM_I, heading, gyro bias, whether heading is confident |
+| APDS | APDS-9960 found and its ID register (expects 0xAB) |
+| NAV | algorithm, current state, map size and outcome |
+| LOG | the newest log lines (the same text the flash log records) |
+
+Settings are in `dev/display.h`: `DISPLAY_HEIGHT` (32 or 64), `DISPLAY_I2C_ADDRESS` (0x3C or 0x3D), and `DISPLAY_SH1106` (1 for 1.3" modules). The 32-pixel screen shows 4 text rows, so it cannot show every log line at once; the flash log holds all of them.
+
+Layout check on the PC: `dev/host_test/build_display_test.sh` prints each page as text. The OLED has not been run on the robot yet.
+
 ## Hardware check (run this first)
 
 `dev/hardware_test/hardware_test.ino` is a standalone sketch that checks each part of the wiring with the real pins, without the navigation code. Open it in the Arduino IDE and run it on the ESP32:

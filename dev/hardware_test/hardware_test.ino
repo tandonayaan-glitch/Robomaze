@@ -22,7 +22,7 @@ static const ChannelPins LEFT_CH[2]  = { { 26, 32 }, { 33, 25 } };   // left L29
 static const ChannelPins RIGHT_CH[2] = { { 13, 12 }, { 14, 27 } };   // right L298N: channel A, channel B
 
 struct Sonar { const char* name; uint8_t trig, echo; };
-static const Sonar SONARS[3] = { { "FRONT", 18, 23 }, { "LEFT", 5, 15 }, { "RIGHT", 17, 34 } };
+static const Sonar SONARS[3] = { { "FRONT", 18, 23 }, { "LEFT", 5, 15 }, { "RIGHT", 19, 35 } };
 
 static const uint8_t MPU_ADDR  = 0x68;
 static const uint8_t APDS_ADDR = 0x39;
