@@ -17,7 +17,7 @@ bool imuInit() {
 #if SIMULATION_MODE
   return true;
 #else
-  Wire.begin(); Wire.setClock(400000);
+  Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN); Wire.setClock(400000);
   uint8_t who = 0;
   if (!rd(0x75, &who, 1)) return false;           // WHO_AM_I: reachable?  (value differs between MPU variants - not checked)
   return wr(0x6B, 0x00)                            // wake up

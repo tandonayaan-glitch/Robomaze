@@ -56,9 +56,9 @@ static const uint8_t PIN_REAR_ECHO  = 255;  // NOT WIRED
 // Until a real button is wired, e-stop is only the serial 'x' command. Fit a hardware kill switch too.
 static const uint8_t PIN_ESTOP_BUTTON = 2;  // PLACEHOLDER - set to the real pin (or leave unwired)
 
-// I2C bus (ESP32 default Wire pins: SDA = GPIO 21, SCL = GPIO 22). Shared by the IMU and the colour sensor.
-static const uint8_t I2C_SDA_PIN = 21;
-static const uint8_t I2C_SCL_PIN = 22;
+// I2C bus: SDA = GPIO 16 (RX2), SCL = GPIO 17 (TX2). Shared by the MPU, APDS-9960 and OLED.
+static const uint8_t I2C_SDA_PIN = 16;
+static const uint8_t I2C_SCL_PIN = 17;
 // APDS-9960 colour sensor address (not read by any code yet).
 static const uint8_t APDS9960_I2C_ADDRESS = 0x39;
 

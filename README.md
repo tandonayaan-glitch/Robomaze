@@ -14,7 +14,7 @@ Each file has its own copy of the pin/threshold section ("section: sensor_config
 
 ## OLED status screen (V2)
 
-`dev/display.cpp` drives a 1.3" 128×64 monochrome OLED (SH1106 controller, I2C address 0x3C, silkscreen `RGL 1.3" v2.2`). It is wired to ESP32 GPIO 21 (SDA) and GPIO 22 (SCL), on the same bus as the MPU and APDS-9960. VCC goes to the 5 V (VIN) pin; the board's own regulator makes 3.3 V for the logic.
+`dev/display.cpp` drives a 1.3" 128×64 monochrome OLED (SH1106 controller, I2C address 0x3C, silkscreen `RGL 1.3" v2.2`). It is wired to ESP32 GPIO 16 (SDA) and GPIO 17 (SCL), on the same bus as the MPU and APDS-9960. VCC goes to the 5 V (VIN) pin; the board's own regulator makes 3.3 V for the logic.
 
 It needs the **U8g2** library: in the Arduino IDE, open Tools > Manage Libraries, search "U8g2", and install it. The screen uses `U8G2_SH1106_128X64_NONAME_F_HW_I2C`. Using an SSD1306 driver on this panel shifts the picture by 2 pixels.
 

@@ -53,7 +53,7 @@ static bool i2cWriteReg(uint8_t addr, uint8_t reg, uint8_t val) {
 
 // ----------------------------- 1-3: I2C ---------------------------------------
 static void testI2C() {
-  Serial.println(F("\n== 1. I2C bus (SDA 21, SCL 22) =="));
+  Serial.println(F("\n== 1. I2C bus (SDA 16, SCL 17) =="));
   report(i2cPresent(MPU_ADDR),  "MPU answers at 0x68");
   report(i2cPresent(APDS_ADDR), "APDS-9960 answers at 0x39");
 }
@@ -172,7 +172,7 @@ void setup() {
     pinMode(RIGHT_CH[i].in1, OUTPUT); pinMode(RIGHT_CH[i].in2, OUTPUT);
   }
   stopAll();
-  Wire.begin(21, 22);                                    // SDA 21, SCL 22
+  Wire.begin(16, 17);                                    // SDA 16, SCL 17
   Serial.println(F("\n##### ROBOMAZE HARDWARE TEST #####"));
   testI2C();
   testMPU();

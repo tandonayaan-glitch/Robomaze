@@ -4,9 +4,9 @@
 //
 //  Needs the "U8g2" library (Arduino Library Manager).
 //  Wiring (same as dev/sensor_config.h):
-//    OLED  SDA 21, SCL 22, VCC 5V (VIN), GND        address 0x3C, SH1106
-//    MPU   SDA 21, SCL 22, VCC 3V3, GND             address 0x68
-//    APDS  SDA 21, SCL 22, VIN 3V3, GND             address 0x39
+//    OLED  SDA 16, SCL 17, VCC 5V (VIN), GND        address 0x3C, SH1106
+//    MPU   SDA 16, SCL 17, VCC 3V3, GND             address 0x68
+//    APDS  SDA 16, SCL 17, VIN 3V3, GND             address 0x39
 //    Ultrasonic FRONT  TRIG 18, ECHO 23
 //    Ultrasonic LEFT   TRIG 5,  ECHO 15
 //    Ultrasonic RIGHT  TRIG 19, ECHO 35
@@ -22,7 +22,7 @@
 #include <string.h>
 
 // ----------------------------- pins and addresses ----------------------------
-static const uint8_t I2C_SDA = 21, I2C_SCL = 22;
+static const uint8_t I2C_SDA = 16, I2C_SCL = 17;
 static const uint8_t OLED_ADDR = 0x3C, MPU_ADDR = 0x68, APDS_ADDR = 0x39;
 
 struct Sonar { const char* name; uint8_t trig, echo; };
@@ -144,7 +144,7 @@ static const char* colourName(uint16_t c, uint16_t r, uint16_t g, uint16_t b) {
 
 // ----------------------------- tests -----------------------------------------
 static void testI2C() {
-  say("== I2C bus (SDA 21, SCL 22) ==");
+  say("== I2C bus (SDA 16, SCL 17) ==");
   check(i2cPresent(OLED_ADDR), "OLED answers at 0x3C");
   check(i2cPresent(MPU_ADDR),  "MPU answers at 0x68");
   check(i2cPresent(APDS_ADDR), "APDS-9960 answers at 0x39");
