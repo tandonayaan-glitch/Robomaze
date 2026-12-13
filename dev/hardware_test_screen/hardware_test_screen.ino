@@ -9,7 +9,7 @@
 //    APDS  SDA 21, SCL 22, VIN 3V3, GND             address 0x39
 //    Ultrasonic FRONT  TRIG 18, ECHO 23
 //    Ultrasonic LEFT   TRIG 5,  ECHO 15
-//    Ultrasonic RIGHT  TRIG 19, ECHO 35
+//    Ultrasonic RIGHT  TRIG 17, ECHO 35
 //
 //  Steps: I2C scan, MPU identity + gyro, APDS identity, ultrasonic check,
 //  then a live loop that repeats all readings every 0.5 s.
@@ -26,7 +26,7 @@ static const uint8_t I2C_SDA = 21, I2C_SCL = 22;
 static const uint8_t OLED_ADDR = 0x3C, MPU_ADDR = 0x68, APDS_ADDR = 0x39;
 
 struct Sonar { const char* name; uint8_t trig, echo; };
-static const Sonar SONARS[3] = { { "FRONT", 18, 23 }, { "LEFT", 5, 15 }, { "RIGHT", 19, 35 } };
+static const Sonar SONARS[3] = { { "FRONT", 18, 23 }, { "LEFT", 5, 15 }, { "RIGHT", 17, 35 } };
 
 // ----------------------------- screen ----------------------------------------
 // 1.3" 128x64 SH1106. U8g2 handles the SH1106 column offset.
